@@ -73,6 +73,29 @@ npm run build
 - `src/cli.ts` — CLI for `replay` and `drift`
 - `src/client/` — React 19 UI (Webhook Inbox, Entitlement Drift, Endpoints)
 
+## Documentation & Full Plan
+
+The complete architecture, product, security, and go-to-market specification lives in [`docs/`](./docs/01-product-spec.md):
+
+| Document | Scope |
+| :--- | :--- |
+| [docs/01-product-spec.md](./docs/01-product-spec.md) | Product specification, target personas, competitive wedge vs. Hookdeck/Svix/Stigg, end-to-end user flows, and non-goals |
+| [docs/02-architecture.md](./docs/02-architecture.md) | v0.1 Starter vs. v1.0 Production architecture (`202 Accepted` queue, DLQ, WebSocket tunnel, monotonic ordering), ADRs & failure modes |
+| [docs/03-data-and-api.md](./docs/03-data-and-api.md) | Exact v0.1 SQLite DDL, planned v1.0 PostgreSQL + RLS schema, full HTTP/CLI API contracts & snapshot specification |
+| [docs/04-security-and-ops.md](./docs/04-security-and-ops.md) | Threat model audit of v0.1 gaps, AES-256-GCM envelope encryption, SSRF egress allowlisting, deployment topologies, SLOs & runbooks |
+| [docs/05-roadmap.md](./docs/05-roadmap.md) | 4-phase implementation roadmap (Phase 1 to Phase 4), exact file change plan, migrations, and verification gates |
+| [docs/06-gtm-and-pricing.md](./docs/06-gtm-and-pricing.md) | Flat-rate pricing (`$0` OSS / `$12` Indie / `$29` Scale), bottom-up COGS math (>85% margin), organic distribution loops & 4-week launch plan |
+
+### v0.1 Starter vs. v1.0 Production Progression
+
+| Area | Shipped in v0.1 Starter | Planned for v1.0 Production |
+| :--- | :--- | :--- |
+| **Ingest & Delivery** | Synchronous `POST /ingest/:ingestKey` -> inline `forwardEvent` (`10s` timeout) | `<50ms` `202 Accepted` async queue (`delivery_jobs`), backoff + jitter, circuit breaker & DLQ |
+| **Storage & Isolation** | Local SQLite WAL (`HOOKLEDGER_DB_PATH`), single-user OSS mode | Monthly-partitioned PostgreSQL + workspace auth + Row-Level Security (RLS) |
+| **Secrets & Egress** | Plaintext SQLite secrets; `http://`/`https://` URL check | AES-256-GCM envelope encryption, masked APIs, dual-secret rotation, DNS-validated SSRF allowlist |
+| **Localhost Replay** | `node src/cli.ts replay <id> --to <url>` (direct server HTTP) | Outbound WebSocket CLI tunnel (`hookledger listen`) + bulk filtered replay |
+| **Drift Reconciliation** | Manual UI/CLI audit from webhook order (`created_at ASC`) | Monotonic `provider_created_at` ordering + direct Stripe `rk_live_`/Razorpay/LemonSqueezy API sync + nightly Slack/Discord alerts |
+
 ## License
 
 MIT © 2026 Vamsi Krishna Chandaluri
