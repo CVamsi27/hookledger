@@ -4,6 +4,7 @@ import { createDatabase } from "../src/server/db.ts";
 import {
   computeEntitlementDrift,
   deriveProviderEntitlements,
+  runDriftAudit,
 } from "../src/server/reconciler.ts";
 import type { AppEntitlementRecord, ProviderEntitlement } from "../src/shared/types.ts";
 
@@ -183,6 +184,75 @@ describe("reconciler: deriveProviderEntitlements", () => {
         billingStatus: "active",
         latestEventId: "evt_b",
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces monotonic COALESCE(provider_created_at, created_at) ordering so late older webhook never overwrites newer state", () => {
+    const db = createDatabase(":memory:");
+    try {
+      db.prepare(
+        `INSERT INTO endpoints (id, name, provider, ingest_key, signing_secret, target_url, created_at)
+         VALUES ('ep_ooo', 'Stripe Out-of-Order', 'stripe', 'ing_ooo', 'whsec_ooo', 'http://127.0.0.1:9/hook', '2026-01-01T00:00:00.000Z')`,
+      ).run();
+
+      const insertEvent = db.prepare(
+        `INSERT INTO webhook_events (
+          id, endpoint_id, provider, provider_event_id, provider_created_at, event_type,
+          signature_valid, is_duplicate, customer_email, customer_id,
+          plan_id, billing_status, headers_json, raw_body, delivery_status, created_at
+        ) VALUES (?, 'ep_ooo', 'stripe', ?, ?, ?, 1, 0, ?, ?, ?, ?, '{}', '{}', 'delivered', ?)`,
+      );
+
+      // Newer cancellation (provider t=200) arrives FIRST at ingest time 10:00:10
+      insertEvent.run(
+        "evt_sub_deleted_t200",
+        "evt_stripe_del_200",
+        "2026-12-01T10:03:20.000Z", // t=200
+        "customer.subscription.deleted",
+        "race@acme.io",
+        "cus_race_1",
+        "pro_monthly",
+        "canceled",
+        "2026-12-01T10:00:10.000Z",
+      );
+
+      // Older invoice.paid (provider t=100) arrives LATE at ingest time 10:00:45
+      insertEvent.run(
+        "evt_invoice_paid_t100",
+        "evt_stripe_paid_100",
+        "2026-12-01T10:01:40.000Z", // t=100
+        "invoice.paid",
+        "race@acme.io",
+        "cus_race_1",
+        "pro_monthly",
+        "active",
+        "2026-12-01T10:00:45.000Z",
+      );
+
+      const entitlements = deriveProviderEntitlements(db, "ep_ooo");
+      assert.equal(entitlements.length, 1);
+      assert.deepEqual(entitlements[0], {
+        customerId: "cus_race_1",
+        customerEmail: "race@acme.io",
+        planId: "pro_monthly",
+        billingStatus: "canceled",
+        latestEventId: "evt_sub_deleted_t200",
+      });
+
+      const audit = runDriftAudit(db, "ep_ooo", [
+        {
+          customerId: "cus_race_1",
+          customerEmail: "race@acme.io",
+          planId: "pro_monthly",
+          status: "active",
+        },
+      ]);
+      assert.equal(audit.sourceMode, "webhook_ledger");
+      assert.equal(audit.revenueLeakCount, 1);
+      assert.equal(audit.items[0].driftKind, "canceled_retains_access");
+      assert.equal(audit.items[0].latestEventId, "evt_sub_deleted_t200");
     } finally {
       db.close();
     }

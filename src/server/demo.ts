@@ -3,7 +3,12 @@ import type { DatabaseSync } from "node:sqlite";
 import type { Hono } from "hono";
 import { encryptSecret, getSecretLast4 } from "./crypto.ts";
 import type { MasterKeyInput } from "./crypto.ts";
-import { getEndpointById, mapEventRow, toEndpointPublicView } from "./db.ts";
+import {
+  getEndpointById,
+  LOCAL_OSS_WORKSPACE_ID,
+  mapEventRow,
+  toEndpointPublicView,
+} from "./db.ts";
 import type { WebhookEventSqlRow } from "./db.ts";
 import type { DnsLookupFn, EgressMode } from "./egress.ts";
 import { buildProviderPayload, normalizeBillingEvent, signPayload } from "./providers.ts";
@@ -151,6 +156,7 @@ async function sendSignedStripeEvent(
 export async function seedDemoIncident(
   context: DemoSeedContext,
   baseUrl: string,
+  workspaceId = LOCAL_OSS_WORKSPACE_ID,
 ): Promise<DemoSeedResult> {
   const { db, demoState } = context;
   const fetcher = context.fetcher ?? fetch;
@@ -172,12 +178,13 @@ export async function seedDemoIncident(
 
   db.prepare(
     `INSERT INTO endpoints (
-      id, name, provider, ingest_key, signing_secret, signing_secret_enc,
+      id, workspace_id, name, provider, ingest_key, signing_secret, signing_secret_enc,
       secret_last4, target_url, snapshot_url, snapshot_auth_token,
       circuit_state, consecutive_failures, created_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, NULL, 'closed', 0, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, NULL, 'closed', 0, ?)`,
   ).run(
     endpointId,
+    workspaceId,
     "Acme SaaS — Stripe Billing",
     "stripe",
     ingestKey,

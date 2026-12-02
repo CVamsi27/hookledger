@@ -5,6 +5,10 @@ import { DatabaseSync } from "node:sqlite";
 import { decryptSecret, maskSecret } from "./crypto.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import type {
+  ApiKeyPublicView,
+  AuditLogRecord,
+  AuthUser,
+  AuthWorkspace,
   CircuitState,
   DeliveryAttemptRecord,
   DeliveryJobRecord,
@@ -13,14 +17,20 @@ import type {
   DriftAuditRecord,
   DriftItemRecord,
   DriftKind,
+  DriftSourceMode,
   EndpointPublicView,
   EndpointRecord,
   Provider,
   WebhookEventRecord,
+  WorkspaceRole,
 } from "../shared/types.ts";
+
+export const LOCAL_OSS_WORKSPACE_ID = "ws_local_default";
+export const LOCAL_OSS_USER_ID = "usr_local_default";
 
 export interface EndpointSqlRow {
   id: string;
+  workspace_id: string;
   name: string;
   provider: string;
   ingest_key: string;
@@ -29,6 +39,8 @@ export interface EndpointSqlRow {
   secondary_signing_secret_enc: string | null;
   secret_rotation_expires_at: string | null;
   secret_last4: string | null;
+  provider_api_key_enc: string | null;
+  provider_api_key_last4: string | null;
   target_url: string;
   snapshot_url: string | null;
   snapshot_auth_token: string | null;
@@ -92,6 +104,7 @@ export interface DeliveryJobSqlRow {
 export interface DriftAuditSqlRow {
   id: string;
   endpoint_id: string;
+  source_mode: string | null;
   total_checked: number;
   synced_count: number;
   churn_risk_count: number;
@@ -114,13 +127,149 @@ export interface DriftItemSqlRow {
   healed_at: string | null;
 }
 
+export interface UserSqlRow {
+  id: string;
+  email: string;
+  name: string | null;
+  created_at: string;
+}
+
+export interface WorkspaceSqlRow {
+  id: string;
+  name: string;
+  slug: string;
+  plan_tier: string;
+  created_at: string;
+}
+
+export interface WorkspaceMemberSqlRow {
+  workspace_id: string;
+  user_id: string;
+  role: string;
+  created_at: string;
+}
+
+export interface AuthSessionSqlRow {
+  id: string;
+  user_id: string;
+  workspace_id: string;
+  token_hash: string;
+  expires_at: string;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface AuthMagicLinkSqlRow {
+  id: string;
+  email: string;
+  token_hash: string;
+  workspace_id: string | null;
+  expires_at: string;
+  consumed_at: string | null;
+  created_at: string;
+}
+
+export interface ApiKeySqlRow {
+  id: string;
+  workspace_id: string;
+  created_by_user_id: string | null;
+  name: string;
+  key_prefix: string;
+  key_hash: string;
+  role: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface AuditLogSqlRow {
+  id: string;
+  workspace_id: string;
+  actor_type: string;
+  actor_id: string | null;
+  action: string;
+  resource_type: string;
+  resource_id: string | null;
+  metadata_json: string;
+  created_at: string;
+}
+
 const TABLES_SQL = `
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
   PRAGMA busy_timeout = 5000;
 
+  CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    slug TEXT NOT NULL UNIQUE,
+    plan_tier TEXT NOT NULL DEFAULT 'free',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'member', 'readonly')),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, user_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS auth_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS auth_magic_links (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    key_prefix TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'member', 'readonly')),
+    last_used_at TEXT,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL,
+    actor_id TEXT,
+    action TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS endpoints (
     id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL DEFAULT 'ws_local_default' REFERENCES workspaces(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     provider TEXT NOT NULL,
     ingest_key TEXT NOT NULL UNIQUE,
@@ -129,6 +278,8 @@ const TABLES_SQL = `
     secondary_signing_secret_enc TEXT,
     secret_rotation_expires_at TEXT,
     secret_last4 TEXT,
+    provider_api_key_enc TEXT,
+    provider_api_key_last4 TEXT,
     target_url TEXT NOT NULL,
     snapshot_url TEXT,
     snapshot_auth_token TEXT,
@@ -192,6 +343,7 @@ const TABLES_SQL = `
   CREATE TABLE IF NOT EXISTS drift_audits (
     id TEXT PRIMARY KEY,
     endpoint_id TEXT NOT NULL REFERENCES endpoints(id) ON DELETE CASCADE,
+    source_mode TEXT NOT NULL DEFAULT 'webhook_ledger',
     total_checked INTEGER NOT NULL,
     synced_count INTEGER NOT NULL,
     churn_risk_count INTEGER NOT NULL,
@@ -216,8 +368,20 @@ const TABLES_SQL = `
 `;
 
 const INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS idx_endpoints_workspace
+    ON endpoints(workspace_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_api_keys_workspace
+    ON api_keys(workspace_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_auth_sessions_token_hash
+    ON auth_sessions(token_hash);
+  CREATE INDEX IF NOT EXISTS idx_auth_magic_links_token_hash
+    ON auth_magic_links(token_hash);
+  CREATE INDEX IF NOT EXISTS idx_audit_logs_workspace
+    ON audit_logs(workspace_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_webhook_events_endpoint_created
     ON webhook_events(endpoint_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_webhook_events_monotonic
+    ON webhook_events(endpoint_id, COALESCE(provider_created_at, created_at) ASC, created_at ASC);
   CREATE INDEX IF NOT EXISTS idx_webhook_events_dedupe
     ON webhook_events(endpoint_id, provider_event_id, signature_valid, is_duplicate);
   CREATE UNIQUE INDEX IF NOT EXISTS uq_webhook_events_idempotency
@@ -258,6 +422,56 @@ function ensurePhase1Migrations(db: DatabaseSync): void {
   ensureColumn(db, "webhook_events", "provider_created_at", "TEXT");
 }
 
+function ensurePhase2Migrations(db: DatabaseSync): void {
+  ensureColumn(db, "endpoints", "workspace_id", "TEXT NOT NULL DEFAULT 'ws_local_default'");
+  ensureColumn(db, "endpoints", "provider_api_key_enc", "TEXT");
+  ensureColumn(db, "endpoints", "provider_api_key_last4", "TEXT");
+  ensureColumn(db, "drift_audits", "source_mode", "TEXT NOT NULL DEFAULT 'webhook_ledger'");
+}
+
+export function ensureLocalOssWorkspace(db: DatabaseSync): {
+  user: AuthUser;
+  workspace: AuthWorkspace;
+} {
+  const nowIso = new Date().toISOString();
+
+  db.prepare(
+    `INSERT OR IGNORE INTO users (id, email, name, created_at)
+     VALUES (?, ?, ?, ?)`,
+  ).run(LOCAL_OSS_USER_ID, "local@hookledger.dev", "Local OSS Admin", nowIso);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO workspaces (id, name, slug, plan_tier, created_at)
+     VALUES (?, ?, ?, 'free', ?)`,
+  ).run(LOCAL_OSS_WORKSPACE_ID, "Local OSS Workspace", "local-oss", nowIso);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created_at)
+     VALUES (?, ?, 'owner', ?)`,
+  ).run(LOCAL_OSS_WORKSPACE_ID, LOCAL_OSS_USER_ID, nowIso);
+
+  const userRow = db
+    .prepare("SELECT * FROM users WHERE id = ?")
+    .get(LOCAL_OSS_USER_ID) as unknown as UserSqlRow;
+  const wsRow = db
+    .prepare("SELECT * FROM workspaces WHERE id = ?")
+    .get(LOCAL_OSS_WORKSPACE_ID) as unknown as WorkspaceSqlRow;
+
+  return {
+    user: {
+      id: userRow.id,
+      email: userRow.email,
+      name: userRow.name,
+    },
+    workspace: {
+      id: wsRow.id,
+      name: wsRow.name,
+      slug: wsRow.slug,
+      role: "owner",
+    },
+  };
+}
+
 export function createDatabase(dbPath?: string): DatabaseSync {
   const resolvedPath =
     dbPath ?? process.env.HOOKLEDGER_DB_PATH ?? path.resolve(process.cwd(), "data/hookledger.db");
@@ -269,7 +483,9 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   const db = new DatabaseSync(resolvedPath);
   db.exec(TABLES_SQL);
   ensurePhase1Migrations(db);
+  ensurePhase2Migrations(db);
   db.exec(INDEXES_SQL);
+  ensureLocalOssWorkspace(db);
   return db;
 }
 
@@ -298,6 +514,7 @@ export function mapEndpointRow(row: EndpointSqlRow): EndpointRecord {
 
   return {
     id: row.id,
+    workspaceId: row.workspace_id || LOCAL_OSS_WORKSPACE_ID,
     name: row.name,
     provider: row.provider as Provider,
     ingestKey: row.ingest_key,
@@ -306,6 +523,8 @@ export function mapEndpointRow(row: EndpointSqlRow): EndpointRecord {
     secondarySigningSecretEnc: row.secondary_signing_secret_enc ?? null,
     secretRotationExpiresAt: row.secret_rotation_expires_at ?? null,
     secretLast4: row.secret_last4 ?? null,
+    providerApiKeyEnc: row.provider_api_key_enc ?? null,
+    providerApiKeyLast4: row.provider_api_key_last4 ?? null,
     targetUrl: row.target_url,
     snapshotUrl: row.snapshot_url,
     snapshotAuthToken: row.snapshot_auth_token,
@@ -393,9 +612,14 @@ export function mapDriftAuditRow(
   row: DriftAuditSqlRow,
   items: DriftItemRecord[],
 ): DriftAuditRecord {
+  const rawMode = row.source_mode;
+  const sourceMode: DriftSourceMode =
+    rawMode === "provider_api" || rawMode === "hybrid" ? rawMode : "webhook_ledger";
+
   return {
     id: row.id,
     endpointId: row.endpoint_id,
+    sourceMode,
     totalChecked: row.total_checked,
     syncedCount: row.synced_count,
     churnRiskCount: row.churn_risk_count,
@@ -413,6 +637,17 @@ export function getEndpointById(db: DatabaseSync, id: string): EndpointRecord | 
   return row ? mapEndpointRow(row) : null;
 }
 
+export function getEndpointByIdForWorkspace(
+  db: DatabaseSync,
+  id: string,
+  workspaceId: string,
+): EndpointRecord | null {
+  const row = db
+    .prepare("SELECT * FROM endpoints WHERE id = ? AND workspace_id = ?")
+    .get(id, workspaceId) as EndpointSqlRow | undefined;
+  return row ? mapEndpointRow(row) : null;
+}
+
 export function getEndpointByIngestKey(db: DatabaseSync, ingestKey: string): EndpointRecord | null {
   const row = db
     .prepare("SELECT * FROM endpoints WHERE ingest_key = ?")
@@ -424,6 +659,16 @@ export function listEndpoints(db: DatabaseSync): EndpointRecord[] {
   const rows = db
     .prepare("SELECT * FROM endpoints ORDER BY created_at DESC, rowid DESC")
     .all() as unknown as EndpointSqlRow[];
+  return rows.map(mapEndpointRow);
+}
+
+export function listEndpointsForWorkspace(
+  db: DatabaseSync,
+  workspaceId: string,
+): EndpointRecord[] {
+  const rows = db
+    .prepare("SELECT * FROM endpoints WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
+    .all(workspaceId) as unknown as EndpointSqlRow[];
   return rows.map(mapEndpointRow);
 }
 
@@ -484,6 +729,20 @@ export function getEndpointSnapshotAuthToken(
   return endpoint.snapshotAuthToken;
 }
 
+export function getEndpointProviderApiKey(
+  endpoint: EndpointRecord,
+  masterKey?: MasterKeyInput,
+): string | null {
+  if (!endpoint.providerApiKeyEnc) {
+    return null;
+  }
+  return decryptSecret(
+    endpoint.providerApiKeyEnc,
+    `${endpoint.id}:provider_api_key`,
+    { masterKey },
+  );
+}
+
 export function toEndpointPublicView(
   endpoint: EndpointRecord,
   masterKey?: MasterKeyInput,
@@ -520,14 +779,36 @@ export function toEndpointPublicView(
     (!endpoint.secretRotationExpiresAt ||
       Date.parse(endpoint.secretRotationExpiresAt) > Date.now());
 
+  const hasProviderApiKey = Boolean(endpoint.providerApiKeyEnc);
+  let providerApiKeyMasked: string | null = null;
+  if (hasProviderApiKey) {
+    if (endpoint.providerApiKeyLast4) {
+      providerApiKeyMasked = `••••${endpoint.providerApiKeyLast4}`;
+    } else if (endpoint.providerApiKeyEnc) {
+      try {
+        const decrypted = decryptSecret(
+          endpoint.providerApiKeyEnc,
+          `${endpoint.id}:provider_api_key`,
+          { masterKey },
+        );
+        providerApiKeyMasked = maskSecret(decrypted);
+      } catch {
+        providerApiKeyMasked = "••••";
+      }
+    }
+  }
+
   return {
     id: endpoint.id,
+    workspaceId: endpoint.workspaceId,
     name: endpoint.name,
     provider: endpoint.provider,
     ingestKey: endpoint.ingestKey,
     signingSecretMasked,
     hasSecondarySecret: hasActiveSecondary,
     secretRotationExpiresAt: endpoint.secretRotationExpiresAt,
+    hasProviderApiKey,
+    providerApiKeyMasked,
     targetUrl: endpoint.targetUrl,
     snapshotUrl: endpoint.snapshotUrl,
     hasSnapshotAuthToken: Boolean(
@@ -544,6 +825,22 @@ export function getEventById(db: DatabaseSync, id: string): WebhookEventRecord |
   const row = db
     .prepare("SELECT * FROM webhook_events WHERE id = ?")
     .get(id) as WebhookEventSqlRow | undefined;
+  return row ? mapEventRow(row) : null;
+}
+
+export function getEventByIdForWorkspace(
+  db: DatabaseSync,
+  id: string,
+  workspaceId: string,
+): WebhookEventRecord | null {
+  const row = db
+    .prepare(
+      `SELECT we.*
+       FROM webhook_events we
+       JOIN endpoints e ON e.id = we.endpoint_id
+       WHERE we.id = ? AND e.workspace_id = ?`,
+    )
+    .get(id, workspaceId) as WebhookEventSqlRow | undefined;
   return row ? mapEventRow(row) : null;
 }
 
@@ -691,5 +988,117 @@ export function listDriftAudits(db: DatabaseSync, endpointId: string): DriftAudi
   return auditRows.map((auditRow) => {
     const itemRows = itemStmt.all(auditRow.id) as unknown as DriftItemSqlRow[];
     return mapDriftAuditRow(auditRow, itemRows.map(mapDriftItemRow));
+  });
+}
+
+export function mapApiKeyRow(row: ApiKeySqlRow): ApiKeyPublicView {
+  const role: WorkspaceRole =
+    row.role === "owner" || row.role === "readonly" ? row.role : "member";
+  return {
+    id: row.id,
+    workspaceId: row.workspace_id,
+    name: row.name,
+    keyPrefix: row.key_prefix,
+    role,
+    lastUsedAt: row.last_used_at ?? null,
+    revokedAt: row.revoked_at ?? null,
+    createdAt: row.created_at,
+  };
+}
+
+export function listApiKeysForWorkspace(
+  db: DatabaseSync,
+  workspaceId: string,
+): ApiKeyPublicView[] {
+  const rows = db
+    .prepare("SELECT * FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
+    .all(workspaceId) as unknown as ApiKeySqlRow[];
+  return rows.map(mapApiKeyRow);
+}
+
+export interface WriteAuditLogInput {
+  workspaceId: string;
+  actorType: "user" | "api_key" | "system";
+  actorId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId?: string | null;
+  metadata?: Record<string, unknown>;
+  createdAt?: string;
+}
+
+export function writeAuditLog(
+  db: DatabaseSync,
+  input: WriteAuditLogInput,
+): AuditLogRecord {
+  const id = `audlog_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const createdAt = input.createdAt ?? new Date().toISOString();
+  const metadata = input.metadata ?? {};
+  const metadataJson = JSON.stringify(metadata);
+
+  db.prepare(
+    `INSERT INTO audit_logs (
+      id, workspace_id, actor_type, actor_id, action, resource_type, resource_id, metadata_json, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    input.workspaceId,
+    input.actorType,
+    input.actorId,
+    input.action,
+    input.resourceType,
+    input.resourceId ?? null,
+    metadataJson,
+    createdAt,
+  );
+
+  return {
+    id,
+    workspaceId: input.workspaceId,
+    actorType: input.actorType,
+    actorId: input.actorId,
+    action: input.action,
+    resourceType: input.resourceType,
+    resourceId: input.resourceId ?? null,
+    metadata,
+    createdAt,
+  };
+}
+
+export function listAuditLogsForWorkspace(
+  db: DatabaseSync,
+  workspaceId: string,
+  limit = 100,
+): AuditLogRecord[] {
+  const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
+  const rows = db
+    .prepare(
+      "SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    )
+    .all(workspaceId, safeLimit) as unknown as AuditLogSqlRow[];
+
+  return rows.map((row) => {
+    let metadata: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(row.metadata_json) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        metadata = parsed as Record<string, unknown>;
+      }
+    } catch {
+      metadata = {};
+    }
+    const actorType: "user" | "api_key" | "system" =
+      row.actor_type === "api_key" || row.actor_type === "system" ? row.actor_type : "user";
+    return {
+      id: row.id,
+      workspaceId: row.workspace_id,
+      actorType,
+      actorId: row.actor_id ?? null,
+      action: row.action,
+      resourceType: row.resource_type,
+      resourceId: row.resource_id ?? null,
+      metadata,
+      createdAt: row.created_at,
+    };
   });
 }

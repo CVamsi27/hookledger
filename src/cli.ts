@@ -11,6 +11,7 @@ interface ParsedArgs {
   targetId: string | null;
   toUrl: string | null;
   serverUrl: string;
+  apiKey: string | null;
   json: boolean;
   help: boolean;
 }
@@ -19,14 +20,15 @@ function printUsage(): void {
   console.log(`HookLedger CLI
 
 Usage:
-  node src/cli.ts replay <eventId> [--to <url>] [--server <url>] [--json]
-  node src/cli.ts drift <endpointId> [--server <url>] [--json]
+  node src/cli.ts replay <eventId> [--to <url>] [--server <url>] [--api-key <key>] [--json]
+  node src/cli.ts drift <endpointId> [--server <url>] [--api-key <key>] [--json]
 
 Options:
-  --to <url>      Override target URL (e.g. http://localhost:3000/webhooks/stripe)
-  --server <url>  HookLedger API base URL (default: ${DEFAULT_SERVER})
-  --json          Print raw JSON response
-  -h, --help      Show help
+  --to <url>       Override target URL (e.g. http://localhost:3000/webhooks/stripe)
+  --server <url>   HookLedger API base URL (default: ${DEFAULT_SERVER})
+  --api-key <key>  Workspace API key (or set HOOKLEDGER_API_KEY env var)
+  --json           Print raw JSON response
+  -h, --help       Show help
 `);
 }
 
@@ -35,6 +37,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
   let targetId: string | null = null;
   let toUrl: string | null = null;
   let serverUrl = process.env.HOOKLEDGER_SERVER ?? DEFAULT_SERVER;
+  let apiKey = process.env.HOOKLEDGER_API_KEY?.trim() || null;
   let json = false;
   let help = false;
 
@@ -76,6 +79,23 @@ function parseCliArgs(argv: string[]): ParsedArgs {
       serverUrl = arg.slice(9);
       continue;
     }
+    if (arg === "--api-key") {
+      const value = argv[i + 1];
+      if (!value || value.startsWith("-")) {
+        throw new Error("Missing value for --api-key");
+      }
+      apiKey = value.trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--api-key=")) {
+      const value = arg.slice(10).trim();
+      if (!value) {
+        throw new Error("Missing value for --api-key");
+      }
+      apiKey = value;
+      continue;
+    }
     if (arg.startsWith("-")) {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -115,9 +135,20 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     targetId,
     toUrl,
     serverUrl: serverUrl.replace(/\/+$/, ""),
+    apiKey,
     json,
     help,
   };
+}
+
+function buildRequestHeaders(apiKey: string | null): Record<string, string> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  return headers;
 }
 
 async function readErrorMessage(response: Response): Promise<string> {
@@ -149,7 +180,7 @@ async function runReplay(args: ParsedArgs): Promise<void> {
     `${args.serverUrl}/api/events/${encodeURIComponent(args.targetId)}/replay`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildRequestHeaders(args.apiKey),
       body: JSON.stringify(payload),
     },
   );
@@ -190,7 +221,7 @@ async function runDrift(args: ParsedArgs): Promise<void> {
     `${args.serverUrl}/api/endpoints/${encodeURIComponent(args.targetId)}/drift-audit`,
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildRequestHeaders(args.apiKey),
       body: JSON.stringify({}),
     },
   );
@@ -208,6 +239,7 @@ async function runDrift(args: ParsedArgs): Promise<void> {
 
   const { audit } = data;
   console.log(`Drift Audit ${audit.id} (Endpoint ${audit.endpointId})`);
+  console.log(`  Source Mode:     ${audit.sourceMode}`);
   console.log(`  Checked:         ${audit.totalChecked}`);
   console.log(`  Synced:          ${audit.syncedCount}`);
   console.log(`  Churn Risks:     ${audit.churnRiskCount}`);

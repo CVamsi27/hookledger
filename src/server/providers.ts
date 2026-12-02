@@ -570,7 +570,8 @@ function normalizeLemonSqueezy(body: JsonRecord): NormalizedBillingEvent {
     toIsoTimestamp(customData.timestamp) ??
     toIsoTimestamp(attrs.updated_at) ??
     toIsoTimestamp(attrs.created_at) ??
-    toIsoTimestamp(meta.created_at);
+    toIsoTimestamp(meta.created_at) ??
+    toIsoTimestamp(meta.timestamp);
 
   return {
     providerEventId: asString(meta.webhook_id) ?? asString(body.id) ?? asString(data.id),
@@ -687,7 +688,10 @@ function normalizeGeneric(body: JsonRecord): NormalizedBillingEvent {
     toIsoTimestamp(body.created_at) ??
     toIsoTimestamp(body.createdAt) ??
     toIsoTimestamp(body.timestamp) ??
+    toIsoTimestamp(body.occurred_at) ??
+    toIsoTimestamp(body.occurredAt) ??
     toIsoTimestamp(data.created_at) ??
+    toIsoTimestamp(data.createdAt) ??
     toIsoTimestamp(data.timestamp);
 
   return {
@@ -734,6 +738,7 @@ export interface TestPayloadInput {
   billingStatus?: string;
   amountCents?: number;
   currency?: string;
+  createdAt?: number | string;
 }
 
 export function buildProviderPayload(
@@ -749,7 +754,17 @@ export function buildProviderPayload(
   const billingStatus = input?.billingStatus ?? "active";
   const amountCents = input?.amountCents ?? 4900;
   const currency = (input?.currency ?? "USD").toLowerCase();
-  const nowSec = Math.floor(Date.now() / 1000);
+  const resolvedDate =
+    input?.createdAt !== undefined
+      ? new Date(
+          typeof input.createdAt === "number"
+            ? input.createdAt > 1e12
+              ? input.createdAt
+              : input.createdAt * 1000
+            : input.createdAt,
+        )
+      : new Date();
+  const nowSec = Math.floor(resolvedDate.getTime() / 1000);
   const nowIso = new Date(nowSec * 1000).toISOString();
 
   switch (provider) {

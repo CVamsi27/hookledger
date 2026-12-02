@@ -2,6 +2,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
   PROVIDERS,
+  WORKSPACE_ROLES,
+  type ApiKeyPublicView,
+  type AuthMeResponse,
   type CircuitState,
   type DeliveryAttemptRecord,
   type DeliveryJobRecord,
@@ -9,9 +12,11 @@ import {
   type DeliveryStatus,
   type DriftAuditRecord,
   type DriftKind,
+  type DriftSourceMode,
   type EndpointPublicView,
   type Provider,
   type WebhookEventRecord,
+  type WorkspaceRole,
 } from "../shared/types.ts";
 
 type ActiveTab = "inbox" | "drift" | "endpoints";
@@ -22,6 +27,26 @@ interface OneTimeSecretBanner {
   action: "created" | "rotated";
   plaintextSigningSecret: string;
   secondaryExpiresAt?: string | null;
+}
+
+interface EditEndpointDraft {
+  name: string;
+  targetUrl: string;
+  snapshotUrl: string;
+  snapshotAuthToken: string;
+  clearSnapshotAuthToken: boolean;
+  providerApiKey: string;
+  clearProviderApiKey: boolean;
+}
+
+class ApiHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+  }
 }
 
 const STATUS_FILTERS: Array<{ value: "all" | DeliveryStatus; label: string }> = [
@@ -63,6 +88,12 @@ const DRIFT_LABELS: Record<DriftKind, string> = {
   paid_missing_access: "Churn Risk",
   canceled_retains_access: "Revenue Leak",
   plan_mismatch: "Plan Mismatch",
+};
+
+const SOURCE_MODE_LABELS: Record<DriftSourceMode, string> = {
+  webhook_ledger: "webhook_ledger",
+  provider_api: "provider_api",
+  hybrid: "hybrid",
 };
 
 function formatCurrency(amountCents: number | null, currency: string | null): string {
@@ -125,12 +156,31 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
       typeof (parsed as { error: unknown }).error === "string"
         ? (parsed as { error: string }).error
         : `Request failed (${response.status})`;
-    throw new Error(errMsg);
+    throw new ApiHttpError(errMsg, response.status);
   }
   return parsed as T;
 }
 
 export function App() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [auth, setAuth] = useState<AuthMeResponse | null>(null);
+  const [loginEmail, setLoginEmail] = useState("founder@acme.io");
+  const [magicLinkInfo, setMagicLinkInfo] = useState<{
+    email: string;
+    expiresAt: string;
+    devToken?: string;
+  } | null>(null);
+  const [manualToken, setManualToken] = useState("");
+  const [authNotice, setAuthNotice] = useState<{ kind: "info" | "error"; text: string } | null>(
+    null,
+  );
+
+  const [showApiKeysModal, setShowApiKeysModal] = useState(false);
+  const [apiKeys, setApiKeys] = useState<ApiKeyPublicView[]>([]);
+  const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyRole, setNewKeyRole] = useState<WorkspaceRole>("member");
+  const [createdPlaintextKey, setCreatedPlaintextKey] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<ActiveTab>("inbox");
   const [endpoints, setEndpoints] = useState<EndpointPublicView[]>([]);
   const [events, setEvents] = useState<WebhookEventRecord[]>([]);
@@ -154,10 +204,13 @@ export function App() {
   const [epTargetUrl, setEpTargetUrl] = useState("");
   const [epSnapshotUrl, setEpSnapshotUrl] = useState("");
   const [epSnapshotToken, setEpSnapshotToken] = useState("");
+  const [epProviderKey, setEpProviderKey] = useState("");
   const [epSecret, setEpSecret] = useState("");
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
   const [oneTimeSecretBanner, setOneTimeSecretBanner] =
     useState<OneTimeSecretBanner | null>(null);
+  const [editingEndpointId, setEditingEndpointId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<EditEndpointDraft | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -165,6 +218,51 @@ export function App() {
     kind: "info" | "error";
     text: string;
   } | null>(null);
+
+  const handleAuthError = useCallback((err: unknown): boolean => {
+    if (err instanceof ApiHttpError && err.status === 401) {
+      setAuth({
+        authenticated: false,
+        authMode: "required",
+        authMethod: null,
+        user: null,
+        workspace: null,
+      });
+      return true;
+    }
+    return false;
+  }, []);
+
+  const loadAuth = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const me = await apiJson<AuthMeResponse>("/api/auth/me");
+      setAuth(me);
+    } catch (err) {
+      if (err instanceof ApiHttpError && err.status === 401) {
+        setAuth({
+          authenticated: false,
+          authMode: "required",
+          authMethod: null,
+          user: null,
+          workspace: null,
+        });
+      } else {
+        setAuthNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAuth();
+  }, [loadAuth]);
+
+  const isAuthenticated = Boolean(auth?.authenticated && auth.workspace);
 
   const loadEndpoints = useCallback(async () => {
     const data = await apiJson<{ endpoints: EndpointPublicView[] }>("/api/endpoints");
@@ -235,32 +333,71 @@ export function App() {
     }
   }, []);
 
+  const loadApiKeys = useCallback(async () => {
+    try {
+      const data = await apiJson<{ apiKeys: ApiKeyPublicView[] }>("/api/api-keys");
+      setApiKeys(data.apiKeys);
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }, [handleAuthError]);
+
   useEffect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
     loadEndpoints().catch((err) => {
-      setBannerNotice({ kind: "error", text: err.message });
+      if (!handleAuthError(err)) {
+        setBannerNotice({ kind: "error", text: err.message });
+      }
     });
-  }, [loadEndpoints]);
+  }, [handleAuthError, isAuthenticated, loadEndpoints]);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
     loadEvents().catch((err) => {
-      setBannerNotice({ kind: "error", text: err.message });
+      if (!handleAuthError(err)) {
+        setBannerNotice({ kind: "error", text: err.message });
+      }
     });
-  }, [loadEvents]);
+  }, [handleAuthError, isAuthenticated, loadEvents]);
 
   useEffect(() => {
-    loadEventDetail(selectedEventId);
-  }, [loadEventDetail, selectedEventId]);
+    if (!isAuthenticated) {
+      return;
+    }
+    void loadEventDetail(selectedEventId);
+  }, [isAuthenticated, loadEventDetail, selectedEventId]);
 
   useEffect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
     if (selectedDriftEndpointId) {
-      loadDriftAudits(selectedDriftEndpointId);
+      void loadDriftAudits(selectedDriftEndpointId);
     } else {
       setLatestAudit(null);
     }
-  }, [loadDriftAudits, selectedDriftEndpointId]);
+  }, [isAuthenticated, loadDriftAudits, selectedDriftEndpointId]);
+
+  useEffect(() => {
+    if (isAuthenticated && showApiKeysModal) {
+      void loadApiKeys();
+    }
+  }, [isAuthenticated, loadApiKeys, showApiKeysModal]);
 
   // Poll briefly while any event is actively queued or processing in the background worker.
   useEffect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
     const hasQueuedEvents =
       events.some((ev) => ev.deliveryStatus === "queued") ||
       selectedEventDetail?.deliveryJob?.status === "queued" ||
@@ -281,7 +418,148 @@ export function App() {
     }, 600);
 
     return () => clearTimeout(timer);
-  }, [events, loadEndpoints, loadEventDetail, loadEvents, selectedEventDetail, selectedEventId]);
+  }, [
+    events,
+    isAuthenticated,
+    loadEndpoints,
+    loadEventDetail,
+    loadEvents,
+    selectedEventDetail,
+    selectedEventId,
+  ]);
+
+  const handleRequestMagicLink = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyKey("auth-request");
+    setAuthNotice(null);
+    try {
+      const res = await apiJson<{
+        ok: boolean;
+        email: string;
+        expiresAt: string;
+        devToken?: string;
+      }>("/api/auth/request-link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: loginEmail }),
+      });
+      setMagicLinkInfo({
+        email: res.email,
+        expiresAt: res.expiresAt,
+        devToken: res.devToken,
+      });
+      if (res.devToken) {
+        setManualToken(res.devToken);
+      }
+      setAuthNotice({
+        kind: "info",
+        text: res.devToken
+          ? `Local magic link generated for ${res.email}. Click Complete Local Sign-In below.`
+          : `Magic link issued for ${res.email}. Check your inbox and paste the verification token below.`,
+      });
+    } catch (err) {
+      setAuthNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleVerifyMagicLink = async (tokenToVerify: string) => {
+    setBusyKey("auth-verify");
+    setAuthNotice(null);
+    try {
+      await apiJson<{ ok: boolean }>("/api/auth/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: tokenToVerify.trim() }),
+      });
+      setMagicLinkInfo(null);
+      setManualToken("");
+      setAuthNotice(null);
+      await loadAuth();
+    } catch (err) {
+      setAuthNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setBusyKey("auth-logout");
+    try {
+      await apiJson<{ ok: boolean }>("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Clear local state regardless.
+    } finally {
+      setBusyKey(null);
+      setShowApiKeysModal(false);
+      setApiKeys([]);
+      setCreatedPlaintextKey(null);
+      setEndpoints([]);
+      setEvents([]);
+      setSelectedEventId(null);
+      setSelectedEventDetail(null);
+      setLatestAudit(null);
+      setRevealedSecrets({});
+      setOneTimeSecretBanner(null);
+      setBannerNotice(null);
+      await loadAuth();
+    }
+  };
+
+  const handleCreateApiKey = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyKey("create-api-key");
+    setBannerNotice(null);
+    try {
+      const res = await apiJson<{ apiKey: ApiKeyPublicView; plaintextKey: string }>(
+        "/api/api-keys",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: newKeyName, role: newKeyRole }),
+        },
+      );
+      setCreatedPlaintextKey(res.plaintextKey);
+      setNewKeyName("");
+      await loadApiKeys();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRevokeApiKey = async (keyId: string) => {
+    setBusyKey(`revoke-key:${keyId}`);
+    setBannerNotice(null);
+    try {
+      await apiJson<{ revoked: boolean }>(`/api/api-keys/${encodeURIComponent(keyId)}`, {
+        method: "DELETE",
+      });
+      await loadApiKeys();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const handleCopy = async (key: string, value: string) => {
     try {
@@ -329,10 +607,12 @@ export function App() {
         text: `Loaded "${result.endpoint.name}": ${result.events.length} webhooks ingested, ${driftedCount} drifted customer entitlements detected.`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -363,10 +643,12 @@ export function App() {
           : `Replay to ${res.attempt.targetUrl} failed (${res.attempt.errorMessage ?? `HTTP ${res.attempt.httpStatus}`}).`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -394,13 +676,52 @@ export function App() {
         data.audit.planMismatchCount;
       setBannerNotice({
         kind: "info",
-        text: `Drift audit complete: ${data.audit.syncedCount}/${data.audit.totalChecked} synced, ${totalDrift} drifted.`,
+        text: `Drift audit complete (${data.audit.sourceMode}): ${data.audit.syncedCount}/${data.audit.totalChecked} synced, ${totalDrift} drifted.`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleProviderSync = async (endpointId: string) => {
+    if (!endpointId) {
+      return;
+    }
+    setBusyKey("sync");
+    setBannerNotice(null);
+    try {
+      const data = await apiJson<{
+        audit: DriftAuditRecord;
+        syncedProviderCount: number;
+        sourceMode: DriftSourceMode;
+      }>(`/api/endpoints/${encodeURIComponent(endpointId)}/provider-sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
       });
+      setLatestAudit(data.audit);
+      const totalDrift =
+        data.audit.churnRiskCount +
+        data.audit.revenueLeakCount +
+        data.audit.planMismatchCount;
+      setBannerNotice({
+        kind: "info",
+        text: `Synced ${data.syncedProviderCount} provider subscriptions (${data.sourceMode}): ${data.audit.syncedCount}/${data.audit.totalChecked} synced, ${totalDrift} drifted.`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -445,10 +766,12 @@ export function App() {
           : `Heal replay failed (${replayRes.attempt.errorMessage ?? `HTTP ${replayRes.attempt.httpStatus}`}).`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -471,6 +794,7 @@ export function App() {
           targetUrl: epTargetUrl,
           snapshotUrl: epSnapshotUrl || undefined,
           snapshotAuthToken: epSnapshotToken || undefined,
+          providerApiKey: epProviderKey || undefined,
           signingSecret: epSecret || undefined,
         }),
       });
@@ -478,6 +802,7 @@ export function App() {
       setEpTargetUrl("");
       setEpSnapshotUrl("");
       setEpSnapshotToken("");
+      setEpProviderKey("");
       setEpSecret("");
       setOneTimeSecretBanner({
         endpointId: data.endpoint.id,
@@ -492,10 +817,81 @@ export function App() {
         text: `Endpoint "${data.endpoint.name}" created with ingest key ${data.endpoint.ingestKey}.`,
       });
     } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const startEditingEndpoint = (ep: EndpointPublicView) => {
+    if (editingEndpointId === ep.id) {
+      setEditingEndpointId(null);
+      setEditDraft(null);
+      return;
+    }
+    setEditingEndpointId(ep.id);
+    setEditDraft({
+      name: ep.name,
+      targetUrl: ep.targetUrl,
+      snapshotUrl: ep.snapshotUrl ?? "",
+      snapshotAuthToken: "",
+      clearSnapshotAuthToken: false,
+      providerApiKey: "",
+      clearProviderApiKey: false,
+    });
+  };
+
+  const handleSaveEndpointEdit = async (e: FormEvent, endpointId: string) => {
+    e.preventDefault();
+    if (!editDraft) {
+      return;
+    }
+    setBusyKey(`edit:${endpointId}`);
+    setBannerNotice(null);
+    try {
+      const payload: Record<string, unknown> = {
+        name: editDraft.name,
+        targetUrl: editDraft.targetUrl,
+        snapshotUrl: editDraft.snapshotUrl.trim() ? editDraft.snapshotUrl.trim() : null,
+      };
+      if (editDraft.clearSnapshotAuthToken) {
+        payload.snapshotAuthToken = null;
+      } else if (editDraft.snapshotAuthToken.trim()) {
+        payload.snapshotAuthToken = editDraft.snapshotAuthToken.trim();
+      }
+      if (editDraft.clearProviderApiKey) {
+        payload.providerApiKey = null;
+      } else if (editDraft.providerApiKey.trim()) {
+        payload.providerApiKey = editDraft.providerApiKey.trim();
+      }
+
+      const data = await apiJson<{ endpoint: EndpointPublicView }>(
+        `/api/endpoints/${encodeURIComponent(endpointId)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+      setEditingEndpointId(null);
+      setEditDraft(null);
+      await loadEndpoints();
       setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
+        kind: "info",
+        text: `Updated "${data.endpoint.name}" configuration.`,
       });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -523,10 +919,12 @@ export function App() {
         [endpointId]: data.signingSecret,
       }));
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -564,10 +962,12 @@ export function App() {
         text: `Rotated signing secret for "${data.endpoint.name}" with a 24h dual-secret overlap window.`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -596,10 +996,12 @@ export function App() {
         text: `Sent signed test event (${res.event.eventType}) → ${DELIVERY_STATUS_LABELS[res.event.deliveryStatus]}.`,
       });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -620,13 +1022,19 @@ export function App() {
       if (oneTimeSecretBanner?.endpointId === endpointId) {
         setOneTimeSecretBanner(null);
       }
+      if (editingEndpointId === endpointId) {
+        setEditingEndpointId(null);
+        setEditDraft(null);
+      }
       await Promise.all([loadEndpoints(), loadEvents()]);
       setBannerNotice({ kind: "info", text: `Deleted endpoint "${name}".` });
     } catch (err) {
-      setBannerNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : String(err),
-      });
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
     } finally {
       setBusyKey(null);
     }
@@ -651,6 +1059,128 @@ export function App() {
     );
   }, [latestAudit]);
 
+  if (authLoading) {
+    return (
+      <div className="app-shell">
+        <div className="auth-shell">
+          <div className="panel auth-card">
+            <div className="empty-state">
+              <strong>Loading HookLedger Workspace…</strong>
+              Checking session credentials.
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="app-shell">
+        <div className="auth-shell">
+          <div className="panel auth-card">
+            <div className="auth-card-head">
+              <div className="brand">
+                <div className="brand-mark">HL</div>
+                <div>
+                  <h1 className="brand-title">Workspace Sign-In</h1>
+                  <p className="brand-subtitle">
+                    Billing Webhook Ledger, Replay Proxy &amp; Entitlement Drift Auditor
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {authNotice && (
+              <div className={`alert-banner ${authNotice.kind}`} role="status">
+                <span>{authNotice.text}</span>
+                <button
+                  type="button"
+                  className="alert-close"
+                  aria-label="Dismiss message"
+                  onClick={() => setAuthNotice(null)}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+
+            <form className="form-stack" onSubmit={handleRequestMagicLink}>
+              <div className="field">
+                <label htmlFor="auth-email">Work Email</label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  className="input"
+                  required
+                  placeholder="founder@acme.io"
+                  value={loginEmail}
+                  onChange={(e) => setLoginEmail(e.target.value)}
+                />
+              </div>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={busyKey === "auth-request"}
+              >
+                {busyKey === "auth-request" ? "Sending Magic Link…" : "Request Magic Link"}
+              </button>
+            </form>
+
+            {magicLinkInfo?.devToken && (
+              <div className="dev-signin-box">
+                <div className="dev-signin-copy">
+                  <strong>Local Development Magic Token Ready</strong>
+                  <p>
+                    Signed magic-link token generated for{" "}
+                    <span className="mono">{magicLinkInfo.email}</span> (non-production mode).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyKey === "auth-verify"}
+                  onClick={() => handleVerifyMagicLink(magicLinkInfo.devToken as string)}
+                >
+                  {busyKey === "auth-verify" ? "Signing In…" : "Complete Local Sign-In"}
+                </button>
+              </div>
+            )}
+
+            <form
+              className="form-stack auth-token-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleVerifyMagicLink(manualToken);
+              }}
+            >
+              <div className="field">
+                <label htmlFor="auth-token">Magic Link Token</label>
+                <input
+                  id="auth-token"
+                  className="input mono"
+                  placeholder="ml_..."
+                  value={manualToken}
+                  onChange={(e) => setManualToken(e.target.value)}
+                />
+              </div>
+              <button
+                type="submit"
+                className="btn"
+                disabled={!manualToken.trim() || busyKey === "auth-verify"}
+              >
+                {busyKey === "auth-verify" ? "Verifying…" : "Verify Token & Sign In"}
+              </button>
+            </form>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const workspace = auth?.workspace;
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -664,6 +1194,12 @@ export function App() {
           </div>
         </div>
         <div className="topbar-meta">
+          {workspace && (
+            <span className="metric-chip workspace-chip">
+              Workspace <strong>{workspace.name}</strong>
+              <span className="pill pill-provider">{workspace.role}</span>
+            </span>
+          )}
           <span className="metric-chip">
             Endpoints <strong>{endpoints.length}</strong>
           </span>
@@ -673,6 +1209,28 @@ export function App() {
           <span className="metric-chip">
             Failed / DLQ <strong>{failedEventCount}</strong>
           </span>
+          {workspace?.role === "owner" && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setCreatedPlaintextKey(null);
+                setShowApiKeysModal(true);
+              }}
+            >
+              API Keys
+            </button>
+          )}
+          {auth?.authMode !== "none" && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busyKey === "auth-logout"}
+              onClick={handleSignOut}
+            >
+              Sign Out
+            </button>
+          )}
         </div>
       </header>
 
@@ -707,6 +1265,128 @@ export function App() {
           >
             ×
           </button>
+        </div>
+      )}
+
+      {showApiKeysModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="api-keys-modal-title"
+          onClick={() => setShowApiKeysModal(false)}
+        >
+          <div className="panel modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="panel-header">
+              <h2 id="api-keys-modal-title" className="panel-title">
+                Workspace API Keys
+              </h2>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setShowApiKeysModal(false)}
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="modal-body">
+              {createdPlaintextKey && (
+                <div className="secret-banner" style={{ marginTop: 0 }}>
+                  <div className="secret-banner-copy">
+                    <strong>One-Time API Key Created</strong>
+                    <p>Copy this key now. HookLedger stores only its SHA-256 hash.</p>
+                    <div className="secret-banner-value mono">{createdPlaintextKey}</div>
+                  </div>
+                  <div className="secret-banner-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={() => handleCopy("new-api-key", createdPlaintextKey)}
+                    >
+                      {copiedId === "new-api-key" ? "Copied" : "Copy Key"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <form className="api-key-form" onSubmit={handleCreateApiKey}>
+                <input
+                  className="input"
+                  required
+                  placeholder="Key name (e.g. CI Drift Check)"
+                  value={newKeyName}
+                  onChange={(e) => setNewKeyName(e.target.value)}
+                />
+                <select
+                  className="select"
+                  aria-label="API Key Role"
+                  value={newKeyRole}
+                  onChange={(e) => setNewKeyRole(e.target.value as WorkspaceRole)}
+                >
+                  {WORKSPACE_ROLES.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={busyKey === "create-api-key"}
+                >
+                  {busyKey === "create-api-key" ? "Creating…" : "Create API Key"}
+                </button>
+              </form>
+
+              {apiKeys.length === 0 ? (
+                <div className="empty-state">
+                  <strong>No API keys yet</strong>
+                  Create an <span className="mono">hl_key_...</span> token for CI or CLI use.
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Name</th>
+                        <th>Prefix</th>
+                        <th>Role</th>
+                        <th>Created</th>
+                        <th>Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {apiKeys.map((k) => (
+                        <tr key={k.id}>
+                          <td className="cell-primary">{k.name}</td>
+                          <td className="mono">{k.keyPrefix}••••</td>
+                          <td>
+                            <span className="pill pill-provider">{k.role}</span>
+                          </td>
+                          <td className="mono">{formatDateTime(k.createdAt)}</td>
+                          <td>
+                            {k.revokedAt ? (
+                              <span className="cell-sub mono">Revoked</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busyKey === `revoke-key:${k.id}`}
+                                onClick={() => handleRevokeApiKey(k.id)}
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -906,6 +1586,20 @@ export function App() {
                         )}
                       </div>
                     </div>
+                    <div className="kv-card">
+                      <div className="kv-label">Provider Timestamp</div>
+                      <div className="kv-value mono">
+                        {selectedEventDetail.event.providerCreatedAt
+                          ? formatDateTime(selectedEventDetail.event.providerCreatedAt)
+                          : "— (ingest fallback)"}
+                      </div>
+                    </div>
+                    <div className="kv-card">
+                      <div className="kv-label">Ingested At</div>
+                      <div className="kv-value mono">
+                        {formatDateTime(selectedEventDetail.event.createdAt)}
+                      </div>
+                    </div>
                   </div>
 
                   {selectedEventDetail.deliveryJob && (
@@ -1100,12 +1794,25 @@ export function App() {
               >
                 {busyKey === "audit" ? "Auditing…" : "Re-run Drift Audit"}
               </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={!selectedDriftEndpointId || busyKey === "sync"}
+                onClick={() => handleProviderSync(selectedDriftEndpointId)}
+              >
+                {busyKey === "sync" ? "Syncing…" : "Sync Provider API"}
+              </button>
             </div>
             {latestAudit && (
-              <span className="cell-sub mono">
-                Last audit: {formatTime(latestAudit.createdAt)} · {latestAudit.totalChecked}{" "}
-                customers checked
-              </span>
+              <div className="drift-meta-row">
+                <span className={`pill pill-source-${latestAudit.sourceMode} mono`}>
+                  {SOURCE_MODE_LABELS[latestAudit.sourceMode]}
+                </span>
+                <span className="cell-sub mono">
+                  Last audit: {formatTime(latestAudit.createdAt)} · {latestAudit.totalChecked}{" "}
+                  customers checked
+                </span>
+              </div>
             )}
           </div>
 
@@ -1131,14 +1838,21 @@ export function App() {
           <div className="panel drift-table-panel">
             <div className="panel-header">
               <h2 className="panel-title">Provider vs. Application Entitlement Diff</h2>
-              {latestAudit && <span className="cell-sub mono">{latestAudit.id}</span>}
+              {latestAudit && (
+                <div className="drift-meta-row">
+                  <span className={`pill pill-source-${latestAudit.sourceMode} mono`}>
+                    {SOURCE_MODE_LABELS[latestAudit.sourceMode]}
+                  </span>
+                  <span className="cell-sub mono">{latestAudit.id}</span>
+                </div>
+              )}
             </div>
 
             {!latestAudit || latestAudit.items.length === 0 ? (
               <div className="empty-state">
                 <strong>No drift audit results yet</strong>
                 Load the realistic billing incident or select an endpoint with a snapshot URL and
-                click Re-run Drift Audit.
+                click Re-run Drift Audit or Sync Provider API.
               </div>
             ) : (
               <div className="table-scroll">
@@ -1192,6 +1906,8 @@ export function App() {
                               >
                                 {healBusy ? "Healing…" : "Replay & Heal"}
                               </button>
+                            ) : isDrifted ? (
+                              <span className="cell-sub mono">API-discovered drift</span>
                             ) : (
                               <span className="cell-sub mono">
                                 {item.healedAt ? "Healed" : "In sync"}
@@ -1327,6 +2043,19 @@ export function App() {
                 </div>
 
                 <div className="field">
+                  <label htmlFor="ep-provider-key">
+                    Provider Read-Only API Key (optional, encrypted at rest)
+                  </label>
+                  <input
+                    id="ep-provider-key"
+                    className="input mono"
+                    placeholder="rk_live_... or keyId:keySecret"
+                    value={epProviderKey}
+                    onChange={(e) => setEpProviderKey(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
                   <label htmlFor="ep-secret">Signing Secret (auto-generated if blank)</label>
                   <input
                     id="ep-secret"
@@ -1361,6 +2090,7 @@ export function App() {
                   const ingestUrl = `${window.location.origin}/ingest/${ep.ingestKey}`;
                   const revealedValue = revealedSecrets[ep.id];
                   const secretVisible = Boolean(revealedValue);
+                  const isEditing = editingEndpointId === ep.id && editDraft !== null;
 
                   return (
                     <article key={ep.id} className="endpoint-card">
@@ -1381,6 +2111,9 @@ export function App() {
                             {ep.hasSnapshotAuthToken && (
                               <span className="pill pill-provider">Snapshot Auth Set</span>
                             )}
+                            {ep.hasProviderApiKey && (
+                              <span className="pill pill-delivered">Provider Read Key Set</span>
+                            )}
                           </div>
                           <div className="cell-sub mono">{ep.id}</div>
                         </div>
@@ -1392,6 +2125,13 @@ export function App() {
                             onClick={() => handleSendTestEvent(ep.id)}
                           >
                             {busyKey === `test:${ep.id}` ? "Sending…" : "Send Signed Test Event"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => startEditingEndpoint(ep)}
+                          >
+                            {isEditing ? "Cancel Edit" : "Edit / Attach Provider Key"}
                           </button>
                           <button
                             type="button"
@@ -1440,6 +2180,20 @@ export function App() {
                         )}
 
                         <div className="endpoint-detail-row">
+                          <span className="endpoint-detail-key">Provider Key</span>
+                          <span className="endpoint-detail-val">
+                            {ep.providerApiKeyMasked ?? "Not configured"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => startEditingEndpoint(ep)}
+                          >
+                            {ep.hasProviderApiKey ? "Update Key" : "Attach Key"}
+                          </button>
+                        </div>
+
+                        <div className="endpoint-detail-row">
                           <span className="endpoint-detail-key">Signing Secret</span>
                           <span className="endpoint-detail-val">
                             {secretVisible ? revealedValue : ep.signingSecretMasked}
@@ -1479,6 +2233,148 @@ export function App() {
                           </div>
                         )}
                       </div>
+
+                      {isEditing && editDraft && (
+                        <form
+                          className="edit-endpoint-form"
+                          onSubmit={(e) => handleSaveEndpointEdit(e, ep.id)}
+                        >
+                          <div className="edit-endpoint-grid">
+                            <div className="field">
+                              <label htmlFor={`edit-name-${ep.id}`}>Name</label>
+                              <input
+                                id={`edit-name-${ep.id}`}
+                                className="input"
+                                required
+                                value={editDraft.name}
+                                onChange={(e) =>
+                                  setEditDraft({ ...editDraft, name: e.target.value })
+                                }
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`edit-target-${ep.id}`}>Target URL</label>
+                              <input
+                                id={`edit-target-${ep.id}`}
+                                type="url"
+                                className="input mono"
+                                required
+                                value={editDraft.targetUrl}
+                                onChange={(e) =>
+                                  setEditDraft({ ...editDraft, targetUrl: e.target.value })
+                                }
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`edit-snapshot-${ep.id}`}>Snapshot URL</label>
+                              <input
+                                id={`edit-snapshot-${ep.id}`}
+                                type="url"
+                                className="input mono"
+                                placeholder="https://api.myapp.com/internal/entitlements"
+                                value={editDraft.snapshotUrl}
+                                onChange={(e) =>
+                                  setEditDraft({ ...editDraft, snapshotUrl: e.target.value })
+                                }
+                              />
+                            </div>
+                            <div className="field">
+                              <label htmlFor={`edit-snap-token-${ep.id}`}>
+                                Snapshot Bearer Token
+                              </label>
+                              <input
+                                id={`edit-snap-token-${ep.id}`}
+                                className="input mono"
+                                placeholder={
+                                  ep.hasSnapshotAuthToken
+                                    ? "Leave blank to keep existing"
+                                    : "tok_snapshot_..."
+                                }
+                                disabled={editDraft.clearSnapshotAuthToken}
+                                value={editDraft.snapshotAuthToken}
+                                onChange={(e) =>
+                                  setEditDraft({
+                                    ...editDraft,
+                                    snapshotAuthToken: e.target.value,
+                                  })
+                                }
+                              />
+                              {ep.hasSnapshotAuthToken && (
+                                <label className="checkbox-inline">
+                                  <input
+                                    type="checkbox"
+                                    checked={editDraft.clearSnapshotAuthToken}
+                                    onChange={(e) =>
+                                      setEditDraft({
+                                        ...editDraft,
+                                        clearSnapshotAuthToken: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  Clear existing snapshot token
+                                </label>
+                              )}
+                            </div>
+                            <div className="field" style={{ gridColumn: "1 / -1" }}>
+                              <label htmlFor={`edit-provider-key-${ep.id}`}>
+                                Provider Read-Only API Key (Stripe rk_live_ / Razorpay keyId:secret /
+                                LemonSqueezy)
+                              </label>
+                              <input
+                                id={`edit-provider-key-${ep.id}`}
+                                className="input mono"
+                                placeholder={
+                                  ep.providerApiKeyMasked
+                                    ? `Leave blank to keep ${ep.providerApiKeyMasked}`
+                                    : "rk_live_..."
+                                }
+                                disabled={editDraft.clearProviderApiKey}
+                                value={editDraft.providerApiKey}
+                                onChange={(e) =>
+                                  setEditDraft({
+                                    ...editDraft,
+                                    providerApiKey: e.target.value,
+                                  })
+                                }
+                              />
+                              {ep.hasProviderApiKey && (
+                                <label className="checkbox-inline">
+                                  <input
+                                    type="checkbox"
+                                    checked={editDraft.clearProviderApiKey}
+                                    onChange={(e) =>
+                                      setEditDraft({
+                                        ...editDraft,
+                                        clearProviderApiKey: e.target.checked,
+                                      })
+                                    }
+                                  />
+                                  Clear existing provider API key
+                                </label>
+                              )}
+                            </div>
+                          </div>
+                          <div className="edit-endpoint-actions">
+                            <button
+                              type="submit"
+                              className="btn btn-sm btn-primary"
+                              disabled={busyKey === `edit:${ep.id}`}
+                            >
+                              {busyKey === `edit:${ep.id}` ? "Saving…" : "Save Changes"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setEditingEndpointId(null);
+                                setEditDraft(null);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </form>
+                      )}
                     </article>
                   );
                 })

@@ -1,23 +1,36 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
+import {
+  createApiKeyRecord,
+  createAuthService,
+  isValidWorkspaceRole,
+  revokeApiKey,
+  type AuthContext,
+  type AuthMode,
+} from "./auth.ts";
 import { encryptSecret, getSecretLast4 } from "./crypto.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import {
   enqueueDeliveryJob,
   getDeliveryJobById,
-  getEndpointById,
+  getEndpointByIdForWorkspace,
   getEndpointByIngestKey,
+  getEndpointProviderApiKey,
   getEndpointSecondarySecret,
   getEndpointSecret,
   getEndpointSnapshotAuthToken,
   getEventAttempts,
   getEventById,
+  getEventByIdForWorkspace,
   getLatestDeliveryJobForEvent,
+  listApiKeysForWorkspace,
+  listAuditLogsForWorkspace,
   listDriftAudits,
-  listEndpoints,
+  listEndpointsForWorkspace,
   mapEventRow,
   toEndpointPublicView,
+  writeAuditLog,
 } from "./db.ts";
 import type { WebhookEventSqlRow } from "./db.ts";
 import { createDemoState, mountDemoRoutes, seedDemoIncident } from "./demo.ts";
@@ -38,14 +51,22 @@ import {
 } from "./providers.ts";
 import { runDriftAudit } from "./reconciler.ts";
 import { createStaticMiddleware } from "./static.ts";
+import {
+  fetchProviderSubscriptions,
+  ProviderApiError,
+  UnsupportedProviderSyncError,
+} from "./sync/index.ts";
 import { createDeliveryWorker } from "./worker.ts";
 import type { DeliveryWorker } from "./worker.ts";
 import {
   PROVIDERS,
   type AppEntitlementRecord,
   type DeliveryJobRecord,
+  type DriftSourceMode,
+  type EndpointRecord,
   type NormalizedBillingEvent,
   type Provider,
+  type ProviderEntitlement,
 } from "../shared/types.ts";
 
 const MAX_INGEST_BODY_BYTES = 1_048_576;
@@ -61,6 +82,8 @@ export interface CreateAppOptions {
   masterKey?: MasterKeyInput;
   worker?: DeliveryWorker;
   syncIngest?: boolean;
+  authMode?: AuthMode;
+  sessionSecret?: string;
 }
 
 function isValidProvider(value: unknown): value is Provider {
@@ -218,6 +241,85 @@ function normalizeSnapshotArray(rawPayload: unknown): AppEntitlementRecord[] | n
   return normalized;
 }
 
+function normalizeProviderSnapshotArray(rawPayload: unknown): ProviderEntitlement[] | null {
+  if (!Array.isArray(rawPayload)) {
+    return null;
+  }
+
+  const normalized: ProviderEntitlement[] = [];
+  for (const item of rawPayload) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const customerId =
+      typeof rec.customerId === "string"
+        ? rec.customerId.trim()
+        : typeof rec.customer_id === "string"
+          ? rec.customer_id.trim()
+          : "";
+    if (!customerId) {
+      continue;
+    }
+    const customerEmail =
+      typeof rec.customerEmail === "string"
+        ? rec.customerEmail
+        : typeof rec.customer_email === "string"
+          ? rec.customer_email
+          : null;
+    const planId =
+      typeof rec.planId === "string"
+        ? rec.planId
+        : typeof rec.plan_id === "string"
+          ? rec.plan_id
+          : null;
+    const billingStatus =
+      typeof rec.billingStatus === "string" && rec.billingStatus.trim().length > 0
+        ? rec.billingStatus.trim().toLowerCase()
+        : typeof rec.billing_status === "string" && rec.billing_status.trim().length > 0
+          ? rec.billing_status.trim().toLowerCase()
+          : typeof rec.status === "string" && rec.status.trim().length > 0
+            ? rec.status.trim().toLowerCase()
+            : "unknown";
+    const providerUpdatedAt =
+      typeof rec.providerUpdatedAt === "string"
+        ? rec.providerUpdatedAt
+        : typeof rec.provider_updated_at === "string"
+          ? rec.provider_updated_at
+          : null;
+    const latestEventId =
+      typeof rec.latestEventId === "string"
+        ? rec.latestEventId
+        : typeof rec.latest_event_id === "string"
+          ? rec.latest_event_id
+          : null;
+
+    normalized.push({
+      customerId,
+      customerEmail,
+      planId,
+      billingStatus,
+      providerUpdatedAt,
+      latestEventId,
+    });
+  }
+
+  return normalized;
+}
+
+function actorFromAuth(auth: AuthContext): {
+  actorType: "user" | "api_key" | "system";
+  actorId: string | null;
+} {
+  if (auth.authMethod === "api_key") {
+    return { actorType: "api_key", actorId: auth.apiKeyId ?? null };
+  }
+  if (auth.user) {
+    return { actorType: "user", actorId: auth.user.id };
+  }
+  return { actorType: "system", actorId: null };
+}
+
 export function createApp(options: CreateAppOptions): Hono {
   const { db } = options;
   const demoState = options.demoState ?? createDemoState();
@@ -235,6 +337,13 @@ export function createApp(options: CreateAppOptions): Hono {
       dnsLookup,
     });
 
+  const auth = createAuthService({
+    db,
+    authMode: options.authMode,
+    masterKey,
+    sessionSecret: options.sessionSecret,
+  });
+
   const app = new Hono();
 
   function resolveBaseUrl(requestUrl: string): string {
@@ -244,6 +353,115 @@ export function createApp(options: CreateAppOptions): Hono {
     return new URL(requestUrl).origin;
   }
 
+  async function validateUrlOrError(
+    rawUrl: unknown,
+    fieldName: string,
+  ): Promise<{ ok: true; url: string } | { ok: false; status: 400 | 403; error: string }> {
+    const parsed = parseHttpUrl(rawUrl);
+    if (!parsed) {
+      return {
+        ok: false,
+        status: 400,
+        error: `${fieldName} must be a valid http:// or https:// URL`,
+      };
+    }
+    try {
+      await validateOutboundUrl(parsed, { egressMode, dnsLookup });
+      return { ok: true, url: parsed };
+    } catch (err) {
+      if (err instanceof EgressBlockedError) {
+        return {
+          ok: false,
+          status: (err.statusCode === 400 ? 400 : 403) as 400 | 403,
+          error: err.message,
+        };
+      }
+      throw err;
+    }
+  }
+
+  async function resolveAppSnapshot(
+    endpoint: EndpointRecord,
+    body: Record<string, unknown>,
+  ): Promise<
+    | { ok: true; records: AppEntitlementRecord[] }
+    | { ok: false; status: 400 | 403 | 502; error: string }
+  > {
+    if (body.appSnapshot !== undefined) {
+      const normalized = normalizeSnapshotArray(body.appSnapshot);
+      if (!normalized) {
+        return {
+          ok: false,
+          status: 400,
+          error: "appSnapshot must be an array of entitlement records",
+        };
+      }
+      return { ok: true, records: normalized };
+    }
+
+    if (!endpoint.snapshotUrl) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Endpoint has no snapshotUrl and no appSnapshot was provided",
+      };
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+      };
+      const snapshotToken = getEndpointSnapshotAuthToken(endpoint, masterKey);
+      if (snapshotToken) {
+        headers.Authorization = `Bearer ${snapshotToken}`;
+      }
+      const response = await safeOutboundFetch(
+        endpoint.snapshotUrl,
+        {
+          method: "GET",
+          headers,
+          signal: AbortSignal.timeout(10_000),
+        },
+        {
+          fetcher,
+          egressMode,
+          dnsLookup,
+        },
+      );
+      if (!response.ok) {
+        return {
+          ok: false,
+          status: 502,
+          error: `Snapshot URL returned HTTP ${response.status}`,
+        };
+      }
+      const snapshotPayload = (await response.json()) as unknown;
+      const normalized = normalizeSnapshotArray(snapshotPayload);
+      if (!normalized) {
+        return {
+          ok: false,
+          status: 502,
+          error: "Snapshot URL returned an unrecognized entitlement format",
+        };
+      }
+      return { ok: true, records: normalized };
+    } catch (err) {
+      if (err instanceof EgressBlockedError) {
+        return {
+          ok: false,
+          status: (err.statusCode === 400 ? 400 : 403) as 400 | 403,
+          error: err.message,
+        };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 502,
+        error: `Failed to fetch snapshotUrl: ${message}`,
+      };
+    }
+  }
+
   app.get("/api/health", (c) => {
     return c.json({
       ok: true,
@@ -251,6 +469,8 @@ export function createApp(options: CreateAppOptions): Hono {
       timestamp: new Date().toISOString(),
     });
   });
+
+  auth.mountAuthRoutes(app);
 
   app.post("/ingest/:ingestKey", async (c) => {
     const ingestKey = c.req.param("ingestKey");
@@ -484,12 +704,16 @@ export function createApp(options: CreateAppOptions): Hono {
     );
   });
 
-  app.get("/api/endpoints", (c) => {
-    const endpoints = listEndpoints(db).map((ep) => toEndpointPublicView(ep, masterKey));
+  app.get("/api/endpoints", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const endpoints = listEndpointsForWorkspace(db, ctxAuth.workspace.id).map((ep) =>
+      toEndpointPublicView(ep, masterKey),
+    );
     return c.json({ endpoints });
   });
 
-  app.post("/api/endpoints", async (c) => {
+  app.post("/api/endpoints", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const body = await readOptionalJsonBody(c);
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 400);
@@ -507,45 +731,31 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
-    const rawTargetUrl = body.targetUrl ?? body.target_url;
-    const targetUrl = parseHttpUrl(rawTargetUrl);
-    if (!targetUrl) {
-      return c.json({ error: "targetUrl must be a valid http:// or https:// URL" }, 400);
-    }
-
-    try {
-      await validateOutboundUrl(targetUrl, { egressMode, dnsLookup });
-    } catch (err) {
-      if (err instanceof EgressBlockedError) {
-        return c.json({ error: err.message }, err.statusCode as 400 | 403);
-      }
-      throw err;
+    const targetCheck = await validateUrlOrError(body.targetUrl ?? body.target_url, "targetUrl");
+    if (!targetCheck.ok) {
+      return c.json({ error: targetCheck.error }, targetCheck.status);
     }
 
     const rawSnapshotUrl = body.snapshotUrl ?? body.snapshot_url;
     let snapshotUrl: string | null = null;
     if (typeof rawSnapshotUrl === "string" && rawSnapshotUrl.trim().length > 0) {
-      snapshotUrl = parseHttpUrl(rawSnapshotUrl);
-      if (!snapshotUrl) {
-        return c.json(
-          { error: "snapshotUrl must be a valid http:// or https:// URL" },
-          400,
-        );
+      const snapCheck = await validateUrlOrError(rawSnapshotUrl, "snapshotUrl");
+      if (!snapCheck.ok) {
+        return c.json({ error: snapCheck.error }, snapCheck.status);
       }
-      try {
-        await validateOutboundUrl(snapshotUrl, { egressMode, dnsLookup });
-      } catch (err) {
-        if (err instanceof EgressBlockedError) {
-          return c.json({ error: err.message }, err.statusCode as 400 | 403);
-        }
-        throw err;
-      }
+      snapshotUrl = snapCheck.url;
     }
 
     const rawSnapshotToken = body.snapshotAuthToken ?? body.snapshot_auth_token;
     const snapshotAuthToken =
       typeof rawSnapshotToken === "string" && rawSnapshotToken.trim().length > 0
         ? rawSnapshotToken.trim()
+        : null;
+
+    const rawProviderApiKey = body.providerApiKey ?? body.provider_api_key;
+    const providerApiKey =
+      typeof rawProviderApiKey === "string" && rawProviderApiKey.trim().length > 0
+        ? rawProviderApiKey.trim()
         : null;
 
     const rawSecret = body.signingSecret ?? body.signing_secret;
@@ -565,30 +775,49 @@ export function createApp(options: CreateAppOptions): Hono {
     const snapshotAuthTokenEnc = snapshotAuthToken
       ? encryptSecret(snapshotAuthToken, `${endpointId}:snapshot_auth_token`, { masterKey })
       : null;
+    const providerApiKeyEnc = providerApiKey
+      ? encryptSecret(providerApiKey, `${endpointId}:provider_api_key`, { masterKey })
+      : null;
+    const providerApiKeyLast4 = providerApiKey ? getSecretLast4(providerApiKey) : null;
 
     db.prepare(
       `INSERT INTO endpoints (
-        id, name, provider, ingest_key, signing_secret, signing_secret_enc,
-        secret_last4, target_url, snapshot_url, snapshot_auth_token, snapshot_auth_token_enc,
+        id, workspace_id, name, provider, ingest_key, signing_secret, signing_secret_enc,
+        secret_last4, provider_api_key_enc, provider_api_key_last4,
+        target_url, snapshot_url, snapshot_auth_token, snapshot_auth_token_enc,
         circuit_state, consecutive_failures, created_at
-      ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, NULL, ?, 'closed', 0, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, NULL, ?, 'closed', 0, ?)`,
     ).run(
       endpointId,
+      ctxAuth.workspace.id,
       name,
       body.provider,
       ingestKey,
       signingSecretEnc,
       secretLast4,
-      targetUrl,
+      providerApiKeyEnc,
+      providerApiKeyLast4,
+      targetCheck.url,
       snapshotUrl,
       snapshotAuthTokenEnc,
       createdAt,
     );
 
-    const endpoint = getEndpointById(db, endpointId);
+    const endpoint = getEndpointByIdForWorkspace(db, endpointId, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Failed to persist endpoint" }, 500);
     }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "endpoint.created",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+      metadata: { provider: endpoint.provider },
+    });
 
     return c.json(
       {
@@ -599,23 +828,153 @@ export function createApp(options: CreateAppOptions): Hono {
     );
   });
 
-  app.post("/api/endpoints/:id/reveal-secret", (c) => {
+  app.patch("/api/endpoints/:id", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const endpoint = getEndpointById(db, id);
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const sets: string[] = [];
+    const params: Array<string | null> = [];
+    const updatedFields: string[] = [];
+
+    if ("name" in body) {
+      const name = typeof body.name === "string" ? body.name.trim() : "";
+      if (!name) {
+        return c.json({ error: "Endpoint name cannot be empty" }, 400);
+      }
+      sets.push("name = ?");
+      params.push(name);
+      updatedFields.push("name");
+    }
+
+    if ("targetUrl" in body || "target_url" in body) {
+      const rawTargetUrl = "targetUrl" in body ? body.targetUrl : body.target_url;
+      const targetCheck = await validateUrlOrError(rawTargetUrl, "targetUrl");
+      if (!targetCheck.ok) {
+        return c.json({ error: targetCheck.error }, targetCheck.status);
+      }
+      sets.push("target_url = ?");
+      params.push(targetCheck.url);
+      updatedFields.push("targetUrl");
+    }
+
+    if ("snapshotUrl" in body || "snapshot_url" in body) {
+      const rawSnapshotUrl = "snapshotUrl" in body ? body.snapshotUrl : body.snapshot_url;
+      if (rawSnapshotUrl === null || (typeof rawSnapshotUrl === "string" && rawSnapshotUrl.trim() === "")) {
+        sets.push("snapshot_url = ?");
+        params.push(null);
+      } else {
+        const snapCheck = await validateUrlOrError(rawSnapshotUrl, "snapshotUrl");
+        if (!snapCheck.ok) {
+          return c.json({ error: snapCheck.error }, snapCheck.status);
+        }
+        sets.push("snapshot_url = ?");
+        params.push(snapCheck.url);
+      }
+      updatedFields.push("snapshotUrl");
+    }
+
+    if ("snapshotAuthToken" in body || "snapshot_auth_token" in body) {
+      const rawToken =
+        "snapshotAuthToken" in body ? body.snapshotAuthToken : body.snapshot_auth_token;
+      if (rawToken === null || (typeof rawToken === "string" && rawToken.trim() === "")) {
+        sets.push("snapshot_auth_token = NULL", "snapshot_auth_token_enc = ?");
+        params.push(null);
+      } else if (typeof rawToken === "string") {
+        const enc = encryptSecret(rawToken.trim(), `${endpoint.id}:snapshot_auth_token`, {
+          masterKey,
+        });
+        sets.push("snapshot_auth_token = NULL", "snapshot_auth_token_enc = ?");
+        params.push(enc);
+      } else {
+        return c.json({ error: "snapshotAuthToken must be a string or null" }, 400);
+      }
+      updatedFields.push("snapshotAuthToken");
+    }
+
+    if ("providerApiKey" in body || "provider_api_key" in body) {
+      const rawApiKey = "providerApiKey" in body ? body.providerApiKey : body.provider_api_key;
+      if (rawApiKey === null || (typeof rawApiKey === "string" && rawApiKey.trim() === "")) {
+        sets.push("provider_api_key_enc = ?", "provider_api_key_last4 = ?");
+        params.push(null, null);
+      } else if (typeof rawApiKey === "string") {
+        const trimmedKey = rawApiKey.trim();
+        const enc = encryptSecret(trimmedKey, `${endpoint.id}:provider_api_key`, {
+          masterKey,
+        });
+        sets.push("provider_api_key_enc = ?", "provider_api_key_last4 = ?");
+        params.push(enc, getSecretLast4(trimmedKey));
+      } else {
+        return c.json({ error: "providerApiKey must be a string or null" }, 400);
+      }
+      updatedFields.push("providerApiKey");
+    }
+
+    if (sets.length > 0) {
+      params.push(endpoint.id, ctxAuth.workspace.id);
+      db.prepare(
+        `UPDATE endpoints SET ${sets.join(", ")} WHERE id = ? AND workspace_id = ?`,
+      ).run(...params);
+
+      const actor = actorFromAuth(ctxAuth);
+      writeAuditLog(db, {
+        workspaceId: ctxAuth.workspace.id,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        action: "endpoint.updated",
+        resourceType: "endpoint",
+        resourceId: endpoint.id,
+        metadata: { fields: updatedFields },
+      });
+    }
+
+    const updated = getEndpointByIdForWorkspace(db, endpoint.id, ctxAuth.workspace.id);
+    if (!updated) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    return c.json({
+      endpoint: toEndpointPublicView(updated, masterKey),
+    });
+  });
+
+  app.post("/api/endpoints/:id/reveal-secret", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
 
     const signingSecret = getEndpointSecret(db, endpoint, masterKey);
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "endpoint.reveal_secret",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+    });
+
     return c.json({
       id: endpoint.id,
       signingSecret,
     });
   });
 
-  app.post("/api/endpoints/:id/rotate-secret", async (c) => {
+  app.post("/api/endpoints/:id/rotate-secret", auth.requireAuth("owner"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const endpoint = getEndpointById(db, id);
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
@@ -658,19 +1017,31 @@ export function createApp(options: CreateAppOptions): Hono {
            secondary_signing_secret_enc = ?,
            secret_rotation_expires_at = ?,
            secret_last4 = ?
-       WHERE id = ?`,
+       WHERE id = ? AND workspace_id = ?`,
     ).run(
       signingSecretEnc,
       secondarySigningSecretEnc,
       secondaryExpiresAt,
       secretLast4,
       endpoint.id,
+      ctxAuth.workspace.id,
     );
 
-    const updated = getEndpointById(db, endpoint.id);
+    const updated = getEndpointByIdForWorkspace(db, endpoint.id, ctxAuth.workspace.id);
     if (!updated) {
       return c.json({ error: "Failed to update endpoint secret" }, 500);
     }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "endpoint.rotate_secret",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+      metadata: { overlapHours },
+    });
 
     return c.json({
       endpoint: toEndpointPublicView(updated, masterKey),
@@ -679,18 +1050,33 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.delete("/api/endpoints/:id", (c) => {
+  app.delete("/api/endpoints/:id", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const result = db.prepare("DELETE FROM endpoints WHERE id = ?").run(id);
+    const result = db
+      .prepare("DELETE FROM endpoints WHERE id = ? AND workspace_id = ?")
+      .run(id, ctxAuth.workspace.id);
     if (Number(result.changes) === 0) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "endpoint.deleted",
+      resourceType: "endpoint",
+      resourceId: id,
+    });
+
     return c.json({ deleted: true, id });
   });
 
-  app.post("/api/endpoints/:id/test-event", async (c) => {
+  app.post("/api/endpoints/:id/test-event", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const endpoint = getEndpointById(db, id);
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
@@ -737,7 +1123,8 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.json(data, response.status as 200 | 202 | 400 | 401 | 413 | 500);
   });
 
-  app.get("/api/events", (c) => {
+  app.get("/api/events", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
     const endpointId = c.req.query("endpointId")?.trim();
     const status = c.req.query("status")?.trim();
     const provider = c.req.query("provider")?.trim();
@@ -746,40 +1133,45 @@ export function createApp(options: CreateAppOptions): Hono {
     const limit =
       Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 100;
 
-    const conditions: string[] = [];
-    const params: Array<string | number> = [];
+    const conditions: string[] = ["e.workspace_id = ?"];
+    const params: Array<string | number> = [ctxAuth.workspace.id];
 
     if (endpointId) {
-      conditions.push("endpoint_id = ?");
+      conditions.push("we.endpoint_id = ?");
       params.push(endpointId);
     }
     if (status) {
-      conditions.push("delivery_status = ?");
+      conditions.push("we.delivery_status = ?");
       params.push(status);
     }
     if (provider) {
-      conditions.push("provider = ?");
+      conditions.push("we.provider = ?");
       params.push(provider);
     }
     if (q) {
       const pattern = `%${q.toLowerCase()}%`;
       conditions.push(
-        `(LOWER(COALESCE(customer_email, '')) LIKE ?
-          OR LOWER(COALESCE(customer_id, '')) LIKE ?
-          OR LOWER(event_type) LIKE ?
-          OR LOWER(COALESCE(provider_event_id, '')) LIKE ?
-          OR LOWER(COALESCE(plan_id, '')) LIKE ?
-          OR LOWER(id) LIKE ?)`,
+        `(LOWER(COALESCE(we.customer_email, '')) LIKE ?
+          OR LOWER(COALESCE(we.customer_id, '')) LIKE ?
+          OR LOWER(we.event_type) LIKE ?
+          OR LOWER(COALESCE(we.provider_event_id, '')) LIKE ?
+          OR LOWER(COALESCE(we.plan_id, '')) LIKE ?
+          OR LOWER(we.id) LIKE ?)`,
       );
       params.push(pattern, pattern, pattern, pattern, pattern, pattern);
     }
 
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const whereClause = `WHERE ${conditions.join(" AND ")}`;
     params.push(limit);
 
     const rows = db
       .prepare(
-        `SELECT * FROM webhook_events ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        `SELECT we.*
+         FROM webhook_events we
+         JOIN endpoints e ON e.id = we.endpoint_id
+         ${whereClause}
+         ORDER BY we.created_at DESC, we.rowid DESC
+         LIMIT ?`,
       )
       .all(...params) as unknown as WebhookEventSqlRow[];
 
@@ -788,9 +1180,10 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.get("/api/events/:id", (c) => {
+  app.get("/api/events/:id", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const event = getEventById(db, id);
+    const event = getEventByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!event) {
       return c.json({ error: "Event not found" }, 404);
     }
@@ -799,14 +1192,15 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.json({ event, attempts, deliveryJob });
   });
 
-  app.post("/api/events/:id/replay", async (c) => {
+  app.post("/api/events/:id/replay", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const event = getEventById(db, id);
+    const event = getEventByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!event) {
       return c.json({ error: "Event not found" }, 404);
     }
 
-    const endpoint = getEndpointById(db, event.endpointId);
+    const endpoint = getEndpointByIdForWorkspace(db, event.endpointId, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Parent endpoint not found" }, 404);
     }
@@ -818,21 +1212,17 @@ export function createApp(options: CreateAppOptions): Hono {
 
     let overrideTargetUrl: string | undefined;
     if (typeof body.targetUrl === "string" && body.targetUrl.trim().length > 0) {
-      const parsed = parseHttpUrl(body.targetUrl);
-      if (!parsed) {
-        return c.json({ error: "targetUrl must be a valid http:// or https:// URL" }, 400);
+      const targetCheck = await validateUrlOrError(body.targetUrl, "targetUrl");
+      if (!targetCheck.ok) {
+        return c.json({ error: targetCheck.error }, targetCheck.status);
       }
-      overrideTargetUrl = parsed;
+      overrideTargetUrl = targetCheck.url;
     }
 
     const resolvedTargetUrl = overrideTargetUrl ?? endpoint.targetUrl;
-    try {
-      await validateOutboundUrl(resolvedTargetUrl, { egressMode, dnsLookup });
-    } catch (err) {
-      if (err instanceof EgressBlockedError) {
-        return c.json({ error: err.message }, err.statusCode as 400 | 403);
-      }
-      throw err;
+    const resolvedCheck = await validateUrlOrError(resolvedTargetUrl, "targetUrl");
+    if (!resolvedCheck.ok) {
+      return c.json({ error: resolvedCheck.error }, resolvedCheck.status);
     }
 
     const triggerSource =
@@ -843,7 +1233,7 @@ export function createApp(options: CreateAppOptions): Hono {
           : "manual";
 
     const result = await forwardEvent(db, event, {
-      targetUrl: resolvedTargetUrl,
+      targetUrl: resolvedCheck.url,
       triggerSource,
       fetcher,
       egressMode,
@@ -857,9 +1247,10 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.post("/api/endpoints/:id/drift-audit", async (c) => {
+  app.post("/api/endpoints/:id/drift-audit", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const endpoint = getEndpointById(db, id);
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
@@ -869,70 +1260,119 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
 
-    let appSnapshot: AppEntitlementRecord[] | null = null;
-
-    if (body.appSnapshot !== undefined) {
-      appSnapshot = normalizeSnapshotArray(body.appSnapshot);
-      if (!appSnapshot) {
-        return c.json({ error: "appSnapshot must be an array of entitlement records" }, 400);
-      }
-    } else if (endpoint.snapshotUrl) {
-      try {
-        const headers: Record<string, string> = {
-          Accept: "application/json",
-        };
-        const snapshotToken = getEndpointSnapshotAuthToken(endpoint, masterKey);
-        if (snapshotToken) {
-          headers.Authorization = `Bearer ${snapshotToken}`;
-        }
-        const response = await safeOutboundFetch(
-          endpoint.snapshotUrl,
-          {
-            method: "GET",
-            headers,
-            signal: AbortSignal.timeout(10_000),
-          },
-          {
-            fetcher,
-            egressMode,
-            dnsLookup,
-          },
-        );
-        if (!response.ok) {
-          return c.json(
-            { error: `Snapshot URL returned HTTP ${response.status}` },
-            502,
-          );
-        }
-        const snapshotPayload = (await response.json()) as unknown;
-        appSnapshot = normalizeSnapshotArray(snapshotPayload);
-        if (!appSnapshot) {
-          return c.json(
-            { error: "Snapshot URL returned an unrecognized entitlement format" },
-            502,
-          );
-        }
-      } catch (err) {
-        if (err instanceof EgressBlockedError) {
-          return c.json({ error: err.message }, err.statusCode as 400 | 403);
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        return c.json({ error: `Failed to fetch snapshotUrl: ${message}` }, 502);
-      }
-    } else {
-      return c.json(
-        { error: "Endpoint has no snapshotUrl and no appSnapshot was provided" },
-        400,
-      );
+    const snap = await resolveAppSnapshot(endpoint, body);
+    if (!snap.ok) {
+      return c.json({ error: snap.error }, snap.status);
     }
 
-    const audit = runDriftAudit(db, endpoint.id, appSnapshot);
+    const audit = runDriftAudit(db, endpoint.id, snap.records, {
+      sourceMode: "webhook_ledger",
+    });
     return c.json({ audit });
   });
 
-  app.get("/api/endpoints/:id/drift-audits", (c) => {
+  app.post("/api/endpoints/:id/provider-sync", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
-    const endpoint = getEndpointById(db, id);
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const rawSourceMode = body.sourceMode ?? body.source_mode;
+    let sourceMode: DriftSourceMode = "hybrid";
+    if (rawSourceMode !== undefined) {
+      if (rawSourceMode === "provider_api" || rawSourceMode === "hybrid") {
+        sourceMode = rawSourceMode;
+      } else {
+        return c.json({ error: 'sourceMode must be "hybrid" or "provider_api"' }, 400);
+      }
+    }
+
+    let providerRecords: ProviderEntitlement[];
+    const rawProviderSnapshot = body.providerSnapshot ?? body.provider_snapshot;
+    if (rawProviderSnapshot !== undefined) {
+      const normalized = normalizeProviderSnapshotArray(rawProviderSnapshot);
+      if (!normalized) {
+        return c.json(
+          { error: "providerSnapshot must be an array of entitlement records" },
+          400,
+        );
+      }
+      providerRecords = normalized;
+    } else {
+      const inlineApiKey =
+        typeof (body.providerApiKey ?? body.provider_api_key) === "string"
+          ? String(body.providerApiKey ?? body.provider_api_key).trim()
+          : "";
+      const apiKey = inlineApiKey || getEndpointProviderApiKey(endpoint, masterKey);
+      if (!apiKey) {
+        return c.json(
+          {
+            error:
+              "Endpoint has no provider API key configured and no providerSnapshot was provided",
+          },
+          400,
+        );
+      }
+
+      try {
+        providerRecords = await fetchProviderSubscriptions(endpoint.provider, apiKey, {
+          fetcher,
+        });
+      } catch (err) {
+        if (err instanceof UnsupportedProviderSyncError) {
+          return c.json({ error: err.message }, 400);
+        }
+        if (err instanceof ProviderApiError) {
+          return c.json({ error: err.message }, 502);
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json({ error: `Provider API sync failed: ${message}` }, 502);
+      }
+    }
+
+    const snap = await resolveAppSnapshot(endpoint, body);
+    if (!snap.ok) {
+      return c.json({ error: snap.error }, snap.status);
+    }
+
+    const audit = runDriftAudit(db, endpoint.id, snap.records, {
+      sourceMode,
+      providerRecords,
+    });
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "endpoint.provider_sync",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+      metadata: {
+        sourceMode,
+        syncedProviderCount: providerRecords.length,
+        auditId: audit.id,
+      },
+    });
+
+    return c.json({
+      audit,
+      syncedProviderCount: providerRecords.length,
+      sourceMode,
+    });
+  });
+
+  app.get("/api/endpoints/:id/drift-audits", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
     if (!endpoint) {
       return c.json({ error: "Endpoint not found" }, 404);
     }
@@ -941,7 +1381,8 @@ export function createApp(options: CreateAppOptions): Hono {
     });
   });
 
-  app.post("/api/demo/seed", async (c) => {
+  app.post("/api/demo/seed", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
     const baseUrl = resolveBaseUrl(c.req.url);
     const result = await seedDemoIncident(
       {
@@ -954,8 +1395,87 @@ export function createApp(options: CreateAppOptions): Hono {
         dnsLookup,
       },
       baseUrl,
+      ctxAuth.workspace.id,
     );
     return c.json(result, 201);
+  });
+
+  app.get("/api/api-keys", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    return c.json({
+      apiKeys: listApiKeysForWorkspace(db, ctxAuth.workspace.id),
+    });
+  });
+
+  app.post("/api/api-keys", auth.requireAuth("owner"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return c.json({ error: "API key name is required" }, 400);
+    }
+
+    const rawRole = body.role ?? "member";
+    if (!isValidWorkspaceRole(rawRole)) {
+      return c.json({ error: 'role must be one of: owner, member, readonly' }, 400);
+    }
+
+    const created = createApiKeyRecord(db, {
+      workspaceId: ctxAuth.workspace.id,
+      createdByUserId: ctxAuth.user?.id ?? null,
+      name,
+      role: rawRole,
+    });
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "api_key.created",
+      resourceType: "api_key",
+      resourceId: created.apiKey.id,
+      metadata: { name: created.apiKey.name, role: created.apiKey.role },
+    });
+
+    return c.json(created, 201);
+  });
+
+  app.delete("/api/api-keys/:id", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const revoked = revokeApiKey(db, id, ctxAuth.workspace.id);
+    if (!revoked) {
+      return c.json({ error: "API key not found" }, 404);
+    }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "api_key.revoked",
+      resourceType: "api_key",
+      resourceId: id,
+    });
+
+    return c.json({ revoked: true, id });
+  });
+
+  app.get("/api/audit-logs", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const rawLimit = Number(c.req.query("limit") ?? 100);
+    return c.json({
+      auditLogs: listAuditLogsForWorkspace(
+        db,
+        ctxAuth.workspace.id,
+        Number.isFinite(rawLimit) ? rawLimit : 100,
+      ),
+    });
   });
 
   mountDemoRoutes(app, demoState);

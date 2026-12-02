@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.ts";
+import type { AuthMode } from "./auth.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import { createDatabase } from "./db.ts";
 import { createDemoState } from "./demo.ts";
@@ -17,6 +18,8 @@ export interface StartServerOptions {
   egressMode?: EgressMode;
   dnsLookup?: DnsLookupFn;
   masterKey?: MasterKeyInput;
+  authMode?: AuthMode;
+  sessionSecret?: string;
   syncIngest?: boolean;
   pollIntervalMs?: number;
   backoffScheduleMs?: number[];
@@ -60,6 +63,8 @@ export async function startServer(options?: StartServerOptions) {
     egressMode: options?.egressMode,
     dnsLookup: options?.dnsLookup,
     masterKey: options?.masterKey,
+    authMode: options?.authMode,
+    sessionSecret: options?.sessionSecret,
     worker,
     syncIngest: options?.syncIngest,
   });

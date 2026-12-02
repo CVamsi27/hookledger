@@ -40,8 +40,65 @@ export const DRIFT_KINDS = [
 
 export type DriftKind = (typeof DRIFT_KINDS)[number];
 
+export const WORKSPACE_ROLES = ["readonly", "member", "owner"] as const;
+
+export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
+
+export const DRIFT_SOURCE_MODES = [
+  "webhook_ledger",
+  "provider_api",
+  "hybrid",
+] as const;
+
+export type DriftSourceMode = (typeof DRIFT_SOURCE_MODES)[number];
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string | null;
+}
+
+export interface AuthWorkspace {
+  id: string;
+  name: string;
+  slug: string;
+  role: WorkspaceRole;
+}
+
+export interface AuthMeResponse {
+  authenticated: boolean;
+  authMode: "required" | "none";
+  authMethod: "session" | "api_key" | "local_oss" | null;
+  user: AuthUser | null;
+  workspace: AuthWorkspace | null;
+}
+
+export interface ApiKeyPublicView {
+  id: string;
+  workspaceId: string;
+  name: string;
+  keyPrefix: string;
+  role: WorkspaceRole;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface AuditLogRecord {
+  id: string;
+  workspaceId: string;
+  actorType: "user" | "api_key" | "system";
+  actorId: string | null;
+  action: string;
+  resourceType: string;
+  resourceId: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface EndpointRecord {
   id: string;
+  workspaceId: string;
   name: string;
   provider: Provider;
   ingestKey: string;
@@ -50,6 +107,8 @@ export interface EndpointRecord {
   secondarySigningSecretEnc: string | null;
   secretRotationExpiresAt: string | null;
   secretLast4: string | null;
+  providerApiKeyEnc: string | null;
+  providerApiKeyLast4: string | null;
   targetUrl: string;
   snapshotUrl: string | null;
   snapshotAuthToken: string | null;
@@ -62,12 +121,15 @@ export interface EndpointRecord {
 
 export interface EndpointPublicView {
   id: string;
+  workspaceId: string;
   name: string;
   provider: Provider;
   ingestKey: string;
   signingSecretMasked: string;
   hasSecondarySecret: boolean;
   secretRotationExpiresAt: string | null;
+  hasProviderApiKey: boolean;
+  providerApiKeyMasked: string | null;
   targetUrl: string;
   snapshotUrl: string | null;
   hasSnapshotAuthToken: boolean;
@@ -144,6 +206,7 @@ export interface DriftItemRecord {
 export interface DriftAuditRecord {
   id: string;
   endpointId: string;
+  sourceMode: DriftSourceMode;
   totalChecked: number;
   syncedCount: number;
   churnRiskCount: number;
@@ -165,7 +228,8 @@ export interface ProviderEntitlement {
   customerEmail: string | null;
   planId: string | null;
   billingStatus: string;
-  latestEventId: string;
+  latestEventId: string | null;
+  providerUpdatedAt?: string | null;
 }
 
 export interface NormalizedBillingEvent {

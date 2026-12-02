@@ -15,11 +15,33 @@ import type {
   WebhookEventRecord,
 } from "../src/shared/types.ts";
 
+async function loginCookieOverHttp(baseUrl: string, email: string): Promise<string> {
+  const reqRes = await fetch(`${baseUrl}/api/auth/request-link`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  assert.equal(reqRes.status, 200);
+  const { devToken } = (await reqRes.json()) as { devToken: string };
+  assert.ok(devToken);
+
+  const verifyRes = await fetch(`${baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: devToken }),
+  });
+  assert.equal(verifyRes.status, 200);
+  const setCookie = verifyRes.headers.get("set-cookie");
+  assert.ok(setCookie);
+  return setCookie.split(";")[0];
+}
+
 describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => {
   let tmpDir: string;
   let serverInstance: Awaited<ReturnType<typeof startServer>>;
   let downstreamServer: ReturnType<typeof createServer>;
   let downstreamUrl: string;
+  let sessionCookie: string;
   const receivedByDownstream: Array<{
     headers: Record<string, string | string[] | undefined>;
     body: string;
@@ -54,6 +76,8 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       hostname: "127.0.0.1",
       dbPath,
     });
+
+    sessionCookie = await loginCookieOverHttp(serverInstance.baseUrl, "api-owner@acme.io");
   });
 
   after(async () => {
@@ -65,9 +89,16 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
   });
 
   it("creates endpoint with masked secret, enqueues signed ingest (202), enforces duplicate idempotency, rejects bad sig, and replays", async () => {
+    // Unauthenticated request is rejected with 401
+    const unauthRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`);
+    assert.equal(unauthRes.status, 401);
+
     const createRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: sessionCookie,
+      },
       body: JSON.stringify({
         name: "Test Stripe Endpoint",
         provider: "stripe",
@@ -84,6 +115,19 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     assert.match(endpoint.signingSecretMasked, /^whsec_••••/);
     assert.equal((endpoint as unknown as Record<string, unknown>).signingSecret, undefined);
 
+    // PATCH endpoint name
+    const patchRes = await fetch(`${serverInstance.baseUrl}/api/endpoints/${endpoint.id}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: sessionCookie,
+      },
+      body: JSON.stringify({ name: "Test Stripe Endpoint v2" }),
+    });
+    assert.equal(patchRes.status, 200);
+    const patched = (await patchRes.json()) as { endpoint: EndpointPublicView };
+    assert.equal(patched.endpoint.name, "Test Stripe Endpoint v2");
+
     const payload = buildProviderPayload("stripe", {
       providerEventId: "evt_api_test_01",
       customerId: "cus_api_01",
@@ -94,7 +138,7 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     const rawBody = JSON.stringify(payload);
     const signed = signPayload("stripe", rawBody, plaintextSigningSecret);
 
-    // 1. Valid signed ingest returns 202 Accepted and enqueues delivery job
+    // 1. Valid signed ingest returns 202 Accepted and enqueues delivery job (public /ingest route)
     const ingestRes = await fetch(`${serverInstance.baseUrl}/ingest/${endpoint.ingestKey}`, {
       method: "POST",
       headers: {
@@ -115,11 +159,14 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     assert.equal(ingestJson.duplicate, false);
     assert.equal(ingestJson.queued, true);
     assert.equal(ingestJson.job.eventId, ingestJson.event.id);
+    assert.ok(ingestJson.event.providerCreatedAt);
 
     // Drain async queue deterministically and inspect event + deliveryJob + attempts
     await serverInstance.worker.drainDueJobs();
 
-    const detailRes = await fetch(`${serverInstance.baseUrl}/api/events/${ingestJson.event.id}`);
+    const detailRes = await fetch(`${serverInstance.baseUrl}/api/events/${ingestJson.event.id}`, {
+      headers: { Cookie: sessionCookie },
+    });
     assert.equal(detailRes.status, 200);
     const detailJson = (await detailRes.json()) as {
       event: WebhookEventRecord;
@@ -183,7 +230,10 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       `${serverInstance.baseUrl}/api/events/${ingestJson.event.id}/replay`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: sessionCookie,
+        },
         body: JSON.stringify({ targetUrl: downstreamUrl, triggerSource: "localhost_replay" }),
       },
     );
@@ -200,6 +250,7 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
   it("seeds demo billing incident with 2 drifted items and heals drift to 0 after replay", async () => {
     const seedRes = await fetch(`${serverInstance.baseUrl}/api/demo/seed`, {
       method: "POST",
+      headers: { Cookie: sessionCookie },
     });
     assert.equal(seedRes.status, 201);
     const seedData = (await seedRes.json()) as {
@@ -211,6 +262,7 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     assert.equal(seedData.endpoint.name, "Acme SaaS — Stripe Billing");
     assert.equal((seedData.endpoint as unknown as Record<string, unknown>).signingSecret, undefined);
     assert.equal(seedData.events.length, 7);
+    assert.equal(seedData.driftAudit.sourceMode, "webhook_ledger");
     assert.equal(seedData.driftAudit.totalChecked, 5);
     assert.equal(seedData.driftAudit.syncedCount, 3);
     assert.equal(seedData.driftAudit.churnRiskCount, 1);
@@ -230,7 +282,10 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
         `${serverInstance.baseUrl}/api/events/${item.latestEventId}/replay`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: sessionCookie,
+          },
           body: JSON.stringify({ triggerSource: "heal" }),
         },
       );
@@ -250,7 +305,10 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       `${serverInstance.baseUrl}/api/endpoints/${seedData.endpoint.id}/drift-audit`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: sessionCookie,
+        },
         body: JSON.stringify({}),
       },
     );

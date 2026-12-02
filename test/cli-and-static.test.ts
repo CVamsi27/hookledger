@@ -16,12 +16,33 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+async function loginCookieOverHttp(baseUrl: string, email: string): Promise<string> {
+  const reqRes = await fetch(`${baseUrl}/api/auth/request-link`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email }),
+  });
+  assert.equal(reqRes.status, 200);
+  const { devToken } = (await reqRes.json()) as { devToken: string };
+  const verifyRes = await fetch(`${baseUrl}/api/auth/verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: devToken }),
+  });
+  assert.equal(verifyRes.status, 200);
+  const setCookie = verifyRes.headers.get("set-cookie");
+  assert.ok(setCookie);
+  return setCookie.split(";")[0];
+}
+
 describe("CLI, static middleware, filtering, test-event, inline drift audit, and delete", () => {
   let tmpDir: string;
   let staticDir: string;
   let serverInstance: Awaited<ReturnType<typeof startServer>>;
   let downstreamServer: ReturnType<typeof createServer>;
   let downstreamUrl: string;
+  let sessionCookie: string;
+  let apiKey: string;
 
   before(async () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), "hookledger-cli-test-"));
@@ -51,6 +72,20 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
       dbPath: path.join(tmpDir, "cli-test.db"),
       staticDir,
     });
+
+    sessionCookie = await loginCookieOverHttp(serverInstance.baseUrl, "cli-owner@acme.io");
+    const keyRes = await fetch(`${serverInstance.baseUrl}/api/api-keys`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: sessionCookie,
+      },
+      body: JSON.stringify({ name: "CLI Test Key", role: "owner" }),
+    });
+    assert.equal(keyRes.status, 201);
+    const keyJson = (await keyRes.json()) as { plaintextKey: string };
+    apiKey = keyJson.plaintextKey;
+    assert.ok(apiKey.startsWith("hl_key_"));
   });
 
   after(async () => {
@@ -88,10 +123,13 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
     assert.equal(traversalRes.status, 403);
   });
 
-  it("supports test-event, filtering, inline appSnapshot drift audit, CLI replay/drift, and delete", async () => {
+  it("supports test-event, filtering, inline appSnapshot drift audit, CLI replay/drift with --api-key & HOOKLEDGER_API_KEY, and delete", async () => {
     const createRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
       body: JSON.stringify({
         name: "CLI Razorpay Endpoint",
         provider: "razorpay",
@@ -105,7 +143,10 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
       `${serverInstance.baseUrl}/api/endpoints/${endpoint.id}/test-event`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
         body: JSON.stringify({
           customerId: "cus_rzp_cli",
           customerEmail: "cli@razorpay.test",
@@ -121,6 +162,7 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
 
     const filteredRes = await fetch(
       `${serverInstance.baseUrl}/api/events?endpointId=${endpoint.id}&provider=razorpay&status=delivered&q=cli@razorpay.test`,
+      { headers: { Authorization: `Bearer ${apiKey}` } },
     );
     assert.equal(filteredRes.status, 200);
     const filteredData = (await filteredRes.json()) as { events: WebhookEventRecord[] };
@@ -131,7 +173,10 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
       `${serverInstance.baseUrl}/api/endpoints/${endpoint.id}/drift-audit`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
         body: JSON.stringify({
           appSnapshot: [
             {
@@ -147,7 +192,27 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
     const { audit } = (await inlineAuditRes.json()) as { audit: DriftAuditRecord };
     assert.equal(audit.planMismatchCount, 1);
 
-    // Run CLI replay against live ephemeral server
+    // Unauthenticated CLI replay fails with 401
+    await assert.rejects(
+      execFileAsync(
+        process.execPath,
+        [
+          "src/cli.ts",
+          "replay",
+          event.id,
+          "--to",
+          downstreamUrl,
+          "--server",
+          serverInstance.baseUrl,
+        ],
+        {
+          cwd: path.resolve(import.meta.dirname, ".."),
+          env: { ...process.env, HOOKLEDGER_API_KEY: "" },
+        },
+      ),
+    );
+
+    // Run CLI replay against live ephemeral server with --api-key
     const cliReplay = await execFileAsync(
       process.execPath,
       [
@@ -158,6 +223,8 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
         downstreamUrl,
         "--server",
         serverInstance.baseUrl,
+        "--api-key",
+        apiKey,
         "--json",
       ],
       { cwd: path.resolve(import.meta.dirname, "..") },
@@ -166,14 +233,21 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
     assert.equal(replayParsed.ok, true);
     assert.equal(replayParsed.attempt.httpStatus, 200);
 
-    // Seed demo incident via API and verify CLI drift command
-    const demoSeed = await fetch(`${serverInstance.baseUrl}/api/demo/seed`, { method: "POST" });
+    // Seed demo incident via API and verify CLI drift command via HOOKLEDGER_API_KEY env var
+    const demoSeed = await fetch(`${serverInstance.baseUrl}/api/demo/seed`, {
+      method: "POST",
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(demoSeed.status, 201);
     const seeded = (await demoSeed.json()) as { endpoint: EndpointPublicView };
 
     const cliDrift = await execFileAsync(
       process.execPath,
       ["src/cli.ts", "drift", seeded.endpoint.id, "--server", serverInstance.baseUrl, "--json"],
-      { cwd: path.resolve(import.meta.dirname, "..") },
+      {
+        cwd: path.resolve(import.meta.dirname, ".."),
+        env: { ...process.env, HOOKLEDGER_API_KEY: apiKey },
+      },
     );
     const driftParsed = JSON.parse(cliDrift.stdout) as { audit: DriftAuditRecord };
     assert.equal(driftParsed.audit.churnRiskCount, 1);
@@ -183,7 +257,15 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
     await assert.rejects(
       execFileAsync(
         process.execPath,
-        ["src/cli.ts", "replay", "evt_does_not_exist", "--server", serverInstance.baseUrl],
+        [
+          "src/cli.ts",
+          "replay",
+          "evt_does_not_exist",
+          "--server",
+          serverInstance.baseUrl,
+          "--api-key",
+          apiKey,
+        ],
         { cwd: path.resolve(import.meta.dirname, "..") },
       ),
     );
@@ -191,6 +273,7 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
     // Delete endpoint cascades cleanly
     const delRes = await fetch(`${serverInstance.baseUrl}/api/endpoints/${endpoint.id}`, {
       method: "DELETE",
+      headers: { Authorization: `Bearer ${apiKey}` },
     });
     assert.equal(delRes.status, 200);
   });

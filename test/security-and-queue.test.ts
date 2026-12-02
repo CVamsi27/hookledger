@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { createApp } from "../src/server/app.ts";
+import { createApiKeyRecord } from "../src/server/auth.ts";
 import {
   decryptSecret,
   encryptSecret,
@@ -18,6 +19,7 @@ import {
   getDeliveryJobById,
   getEndpointById,
   getEventById,
+  LOCAL_OSS_WORKSPACE_ID,
 } from "../src/server/db.ts";
 import {
   EgressBlockedError,
@@ -57,9 +59,18 @@ describe("Phase 1 Security & Async Queue Verification", () => {
     });
 
     try {
+      const { plaintextKey } = createApiKeyRecord(serverInstance.db, {
+        workspaceId: LOCAL_OSS_WORKSPACE_ID,
+        name: "concurrent-test",
+        role: "owner",
+      });
+
       const epRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${plaintextKey}`,
+        },
         body: JSON.stringify({
           name: "Concurrent Dedupe",
           provider: "stripe",
@@ -141,11 +152,19 @@ describe("Phase 1 Security & Async Queue Verification", () => {
   it("2. rejects > 1 MiB raw body with 413 Payload Too Large and inserts 0 DB rows", async () => {
     const db = createDatabase(":memory:");
     const app = createApp({ db, syncIngest: false });
+    const { plaintextKey } = createApiKeyRecord(db, {
+      workspaceId: LOCAL_OSS_WORKSPACE_ID,
+      name: "size-cap-key",
+      role: "owner",
+    });
 
     try {
       const epRes = await app.request("http://localhost/api/endpoints", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${plaintextKey}`,
+        },
         body: JSON.stringify({
           name: "Size Cap Endpoint",
           provider: "generic",
@@ -300,6 +319,15 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       dnsLookup,
       fetcher: mockFetch,
     });
+    const { plaintextKey } = createApiKeyRecord(db, {
+      workspaceId: LOCAL_OSS_WORKSPACE_ID,
+      name: "ssrf-test-key",
+      role: "owner",
+    });
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${plaintextKey}`,
+    };
 
     try {
       const blockedUrls = [
@@ -313,7 +341,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       for (const badUrl of blockedUrls) {
         const resTarget = await app.request("http://localhost/api/endpoints", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
             name: "Blocked Target",
             provider: "stripe",
@@ -324,7 +352,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
 
         const resSnapshot = await app.request("http://localhost/api/endpoints", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({
             name: "Blocked Snapshot",
             provider: "stripe",
@@ -339,7 +367,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       // Create valid public endpoint and ingest an event
       const okEpRes = await app.request("http://localhost/api/endpoints", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           name: "Public Endpoint",
           provider: "generic",
@@ -366,12 +394,27 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       assert.equal(ingestRes.status, 202);
       const { event } = (await ingestRes.json()) as { event: WebhookEventRecord };
 
+      // Block SSRF targets on PATCH /api/endpoints/:id with 0 fetches
+      fetchCalls = 0;
+      for (const badUrl of blockedUrls) {
+        const patchTargetRes = await app.request(
+          `http://localhost/api/endpoints/${endpoint.id}`,
+          {
+            method: "PATCH",
+            headers: authHeaders,
+            body: JSON.stringify({ targetUrl: badUrl }),
+          },
+        );
+        assert.equal(patchTargetRes.status, 403);
+      }
+      assert.equal(fetchCalls, 0);
+
       // Block SSRF targets on POST /api/events/:id/replay with 0 fetches
       fetchCalls = 0;
       for (const badUrl of blockedUrls) {
         const replayRes = await app.request(`http://localhost/api/events/${event.id}/replay`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({ targetUrl: badUrl }),
         });
         assert.equal(replayRes.status, 403);
@@ -383,7 +426,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
         `http://localhost/api/endpoints/${endpoint.id}/drift-audit`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({}),
         },
       );
@@ -399,7 +442,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
         `http://localhost/api/endpoints/${endpoint.id}/drift-audit`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({}),
         },
       );
@@ -460,13 +503,22 @@ describe("Phase 1 Security & Async Queue Verification", () => {
     // End-to-end API encryption, masking, reveal, and rotation
     const db = createDatabase(":memory:");
     const app = createApp({ db, masterKey: keyBase64 });
+    const { plaintextKey } = createApiKeyRecord(db, {
+      workspaceId: LOCAL_OSS_WORKSPACE_ID,
+      name: "crypto-key",
+      role: "owner",
+    });
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${plaintextKey}`,
+    };
 
     try {
       const oldSecret = "whsec_primary_old_1111";
       const snapshotToken = "tok_snap_secret_5555";
       const createRes = await app.request("http://localhost/api/endpoints", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({
           name: "Encrypted Endpoint",
           provider: "stripe",
@@ -508,7 +560,9 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       assert.ok(rawRow.snapshot_auth_token_enc.startsWith("v1:1:"));
 
       // GET /api/endpoints masks all secrets
-      const listRes = await app.request("http://localhost/api/endpoints");
+      const listRes = await app.request("http://localhost/api/endpoints", {
+        headers: { Authorization: `Bearer ${plaintextKey}` },
+      });
       assert.equal(listRes.status, 200);
       const listJson = (await listRes.json()) as { endpoints: EndpointPublicView[] };
       assert.equal(listJson.endpoints.length, 1);
@@ -525,7 +579,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       // Reveal secret returns plaintext
       const revealRes = await app.request(
         `http://localhost/api/endpoints/${createJson.endpoint.id}/reveal-secret`,
-        { method: "POST" },
+        { method: "POST", headers: { Authorization: `Bearer ${plaintextKey}` } },
       );
       assert.equal(revealRes.status, 200);
       const revealJson = (await revealRes.json()) as { id: string; signingSecret: string };
@@ -537,7 +591,7 @@ describe("Phase 1 Security & Async Queue Verification", () => {
         `http://localhost/api/endpoints/${createJson.endpoint.id}/rotate-secret`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: authHeaders,
           body: JSON.stringify({ newSigningSecret: newSecret, overlapHours: 24 }),
         },
       );
@@ -630,9 +684,17 @@ describe("Phase 1 Security & Async Queue Verification", () => {
     });
 
     try {
+      const { plaintextKey: slowKey } = createApiKeyRecord(serverInstance.db, {
+        workspaceId: LOCAL_OSS_WORKSPACE_ID,
+        name: "slow-test-key",
+        role: "owner",
+      });
       const epRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${slowKey}`,
+        },
         body: JSON.stringify({
           name: "Slow Downstream",
           provider: "stripe",
@@ -710,9 +772,17 @@ describe("Phase 1 Security & Async Queue Verification", () => {
 
     try {
       const app = createApp({ db, worker: idleWorker });
+      const { plaintextKey: cbKey } = createApiKeyRecord(db, {
+        workspaceId: LOCAL_OSS_WORKSPACE_ID,
+        name: "cb-test-key",
+        role: "owner",
+      });
       const epRes = await app.request("http://localhost/api/endpoints", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cbKey}`,
+        },
         body: JSON.stringify({
           name: "Worker CB Endpoint",
           provider: "generic",
@@ -829,11 +899,19 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       },
     });
     const app = createApp({ db, worker });
+    const { plaintextKey: paddleKey } = createApiKeyRecord(db, {
+      workspaceId: LOCAL_OSS_WORKSPACE_ID,
+      name: "paddle-test-key",
+      role: "owner",
+    });
 
     try {
       const epRes = await app.request("http://localhost/api/endpoints", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${paddleKey}`,
+        },
         body: JSON.stringify({
           name: "Paddle Production",
           provider: "paddle",
@@ -878,7 +956,9 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       assert.equal(deliveredBodies.length, 1);
       assert.equal(deliveredBodies[0], rawBody);
 
-      const detailRes = await app.request(`http://localhost/api/events/${okJson.event.id}`);
+      const detailRes = await app.request(`http://localhost/api/events/${okJson.event.id}`, {
+        headers: { Authorization: `Bearer ${paddleKey}` },
+      });
       const detailJson = (await detailRes.json()) as {
         event: WebhookEventRecord;
         attempts: DeliveryAttemptRecord[];

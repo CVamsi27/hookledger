@@ -5,6 +5,7 @@ import type {
   DriftAuditRecord,
   DriftItemRecord,
   DriftKind,
+  DriftSourceMode,
   ProviderEntitlement,
 } from "../shared/types.ts";
 
@@ -14,6 +15,11 @@ interface EventEntitlementRow {
   customer_email: string | null;
   plan_id: string | null;
   billing_status: string | null;
+}
+
+interface EventTimestampRow {
+  id: string;
+  ts: string;
 }
 
 export interface ComputedDriftItem {
@@ -35,6 +41,17 @@ export interface ComputedDriftResult {
   planMismatchCount: number;
   items: ComputedDriftItem[];
 }
+
+export interface ComputeDriftOptions {
+  includeUnmatchedActiveAppRecords?: boolean;
+}
+
+export interface RunDriftAuditOptions {
+  sourceMode?: DriftSourceMode;
+  providerRecords?: ProviderEntitlement[];
+}
+
+export type EventTimestampLookup = Map<string, string> | Record<string, string>;
 
 const ACTIVE_STATUSES = new Set(["active", "trialing"]);
 const CHURNED_STATUSES = new Set([
@@ -77,6 +94,31 @@ function isAppPaidActive(record: AppEntitlementRecord | undefined): boolean {
   return ACTIVE_STATUSES.has(status) && !isFreePlan(plan);
 }
 
+function lookupTimestampIso(
+  record: ProviderEntitlement,
+  eventTimestampById?: EventTimestampLookup,
+): string | null {
+  if (record.providerUpdatedAt) {
+    return record.providerUpdatedAt;
+  }
+  if (!record.latestEventId || !eventTimestampById) {
+    return null;
+  }
+  if (eventTimestampById instanceof Map) {
+    return eventTimestampById.get(record.latestEventId) ?? null;
+  }
+  const value = eventTimestampById[record.latestEventId];
+  return typeof value === "string" ? value : null;
+}
+
+function parseTimestampMs(iso: string | null | undefined): number | null {
+  if (!iso) {
+    return null;
+  }
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
 export function deriveProviderEntitlements(
   db: DatabaseSync,
   endpointId: string,
@@ -89,7 +131,7 @@ export function deriveProviderEntitlements(
          AND signature_valid = 1
          AND is_duplicate = 0
          AND customer_id IS NOT NULL
-       ORDER BY created_at ASC, rowid ASC`,
+       ORDER BY COALESCE(provider_created_at, created_at) ASC, created_at ASC, rowid ASC`,
     )
     .all(endpointId) as unknown as EventEntitlementRow[];
 
@@ -110,15 +152,147 @@ export function deriveProviderEntitlements(
   return Array.from(byCustomer.values());
 }
 
+export function getLedgerEventTimestampMap(
+  db: DatabaseSync,
+  endpointId: string,
+): Map<string, string> {
+  const rows = db
+    .prepare(
+      `SELECT id, COALESCE(provider_created_at, created_at) AS ts
+       FROM webhook_events
+       WHERE endpoint_id = ?
+         AND signature_valid = 1
+         AND is_duplicate = 0`,
+    )
+    .all(endpointId) as unknown as EventTimestampRow[];
+
+  const map = new Map<string, string>();
+  for (const row of rows) {
+    map.set(row.id, row.ts);
+  }
+  return map;
+}
+
+function indexByCustomer(
+  records: ProviderEntitlement[],
+  eventTimestampById?: EventTimestampLookup,
+): Map<string, ProviderEntitlement> {
+  const map = new Map<string, ProviderEntitlement>();
+  for (const record of records) {
+    const existing = map.get(record.customerId);
+    if (!existing) {
+      map.set(record.customerId, record);
+      continue;
+    }
+
+    const existingTs = parseTimestampMs(lookupTimestampIso(existing, eventTimestampById));
+    const candidateTs = parseTimestampMs(lookupTimestampIso(record, eventTimestampById));
+
+    const shouldReplace =
+      (candidateTs !== null && existingTs !== null && candidateTs >= existingTs) ||
+      (candidateTs !== null && existingTs === null) ||
+      (candidateTs === null && existingTs === null);
+
+    if (shouldReplace) {
+      map.set(record.customerId, {
+        ...record,
+        customerEmail: record.customerEmail ?? existing.customerEmail,
+      });
+    }
+  }
+  return map;
+}
+
+export function mergeProviderApiAndLedger(
+  apiRecords: ProviderEntitlement[],
+  ledgerRecords: ProviderEntitlement[],
+  eventTimestampById?: EventTimestampLookup,
+): ProviderEntitlement[] {
+  const apiByCustomer = indexByCustomer(apiRecords);
+  const ledgerByCustomer = indexByCustomer(ledgerRecords, eventTimestampById);
+  const allCustomerIds = new Set<string>([
+    ...apiByCustomer.keys(),
+    ...ledgerByCustomer.keys(),
+  ]);
+
+  const merged: ProviderEntitlement[] = [];
+
+  for (const customerId of allCustomerIds) {
+    const apiRec = apiByCustomer.get(customerId);
+    const ledgerRec = ledgerByCustomer.get(customerId);
+
+    if (apiRec && !ledgerRec) {
+      merged.push({
+        customerId: apiRec.customerId,
+        customerEmail: apiRec.customerEmail ?? null,
+        planId: apiRec.planId ?? null,
+        billingStatus: apiRec.billingStatus,
+        latestEventId: apiRec.latestEventId ?? null,
+        providerUpdatedAt: apiRec.providerUpdatedAt ?? null,
+      });
+      continue;
+    }
+
+    if (!apiRec && ledgerRec) {
+      const ledgerIso = lookupTimestampIso(ledgerRec, eventTimestampById);
+      merged.push({
+        customerId: ledgerRec.customerId,
+        customerEmail: ledgerRec.customerEmail ?? null,
+        planId: ledgerRec.planId ?? null,
+        billingStatus: ledgerRec.billingStatus,
+        latestEventId: ledgerRec.latestEventId ?? null,
+        providerUpdatedAt: ledgerIso ?? ledgerRec.providerUpdatedAt ?? null,
+      });
+      continue;
+    }
+
+    if (!apiRec || !ledgerRec) {
+      continue;
+    }
+
+    const apiIso = apiRec.providerUpdatedAt ?? null;
+    const ledgerIso = lookupTimestampIso(ledgerRec, eventTimestampById);
+    const apiTs = parseTimestampMs(apiIso);
+    const ledgerTs = parseTimestampMs(ledgerIso);
+
+    const ledgerIsStrictlyNewer =
+      ledgerTs !== null && apiTs !== null && ledgerTs > apiTs;
+
+    if (ledgerIsStrictlyNewer) {
+      merged.push({
+        customerId,
+        customerEmail: ledgerRec.customerEmail ?? apiRec.customerEmail ?? null,
+        planId: ledgerRec.planId ?? apiRec.planId ?? null,
+        billingStatus: ledgerRec.billingStatus,
+        latestEventId: ledgerRec.latestEventId ?? apiRec.latestEventId ?? null,
+        providerUpdatedAt: ledgerIso ?? new Date(ledgerTs).toISOString(),
+      });
+    } else {
+      merged.push({
+        customerId,
+        customerEmail: apiRec.customerEmail ?? ledgerRec.customerEmail ?? null,
+        planId: apiRec.planId ?? null,
+        billingStatus: apiRec.billingStatus,
+        latestEventId: ledgerRec.latestEventId ?? apiRec.latestEventId ?? null,
+        providerUpdatedAt: apiIso ?? ledgerIso ?? null,
+      });
+    }
+  }
+
+  return merged;
+}
+
 export function computeEntitlementDrift(
   providerRecords: ProviderEntitlement[],
   appRecords: AppEntitlementRecord[],
+  options?: ComputeDriftOptions,
 ): ComputedDriftResult {
   const appByCustomerId = new Map<string, AppEntitlementRecord>();
   for (const appRecord of appRecords) {
     appByCustomerId.set(appRecord.customerId, appRecord);
   }
 
+  const seenCustomerIds = new Set<string>();
   const items: ComputedDriftItem[] = [];
   let syncedCount = 0;
   let churnRiskCount = 0;
@@ -126,6 +300,7 @@ export function computeEntitlementDrift(
   let planMismatchCount = 0;
 
   for (const provider of providerRecords) {
+    seenCustomerIds.add(provider.customerId);
     const app = appByCustomerId.get(provider.customerId);
     const providerPlan = normalizePlan(provider.planId);
     const providerStatus = provider.billingStatus.toLowerCase();
@@ -175,8 +350,27 @@ export function computeEntitlementDrift(
       appPlan,
       appStatus,
       driftKind,
-      latestEventId: provider.latestEventId,
+      latestEventId: provider.latestEventId ?? null,
     });
+  }
+
+  if (options?.includeUnmatchedActiveAppRecords) {
+    for (const app of appRecords) {
+      if (seenCustomerIds.has(app.customerId) || !isAppPaidActive(app)) {
+        continue;
+      }
+      revenueLeakCount += 1;
+      items.push({
+        customerId: app.customerId,
+        customerEmail: app.customerEmail ?? null,
+        providerPlan: null,
+        providerStatus: "missing",
+        appPlan: normalizePlan(app.planId),
+        appStatus: app.status.trim().toLowerCase(),
+        driftKind: "canceled_retains_access",
+        latestEventId: null,
+      });
+    }
   }
 
   return {
@@ -193,9 +387,25 @@ export function runDriftAudit(
   db: DatabaseSync,
   endpointId: string,
   appRecords: AppEntitlementRecord[],
+  options?: RunDriftAuditOptions,
 ): DriftAuditRecord {
-  const providerRecords = deriveProviderEntitlements(db, endpointId);
-  const computed = computeEntitlementDrift(providerRecords, appRecords);
+  const sourceMode: DriftSourceMode = options?.sourceMode ?? "webhook_ledger";
+
+  let providerRecords: ProviderEntitlement[];
+  if (sourceMode === "provider_api") {
+    providerRecords = options?.providerRecords ?? [];
+  } else if (sourceMode === "hybrid") {
+    const ledgerRecords = deriveProviderEntitlements(db, endpointId);
+    const apiRecords = options?.providerRecords ?? [];
+    const timestamps = getLedgerEventTimestampMap(db, endpointId);
+    providerRecords = mergeProviderApiAndLedger(apiRecords, ledgerRecords, timestamps);
+  } else {
+    providerRecords = options?.providerRecords ?? deriveProviderEntitlements(db, endpointId);
+  }
+
+  const computed = computeEntitlementDrift(providerRecords, appRecords, {
+    includeUnmatchedActiveAppRecords: sourceMode !== "webhook_ledger",
+  });
 
   const auditId = `aud_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
   const createdAt = new Date().toISOString();
@@ -204,11 +414,12 @@ export function runDriftAudit(
   try {
     db.prepare(
       `INSERT INTO drift_audits (
-        id, endpoint_id, total_checked, synced_count, churn_risk_count, revenue_leak_count, plan_mismatch_count, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, endpoint_id, source_mode, total_checked, synced_count, churn_risk_count, revenue_leak_count, plan_mismatch_count, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       auditId,
       endpointId,
+      sourceMode,
       computed.totalChecked,
       computed.syncedCount,
       computed.churnRiskCount,
@@ -258,6 +469,7 @@ export function runDriftAudit(
     return {
       id: auditId,
       endpointId,
+      sourceMode,
       totalChecked: computed.totalChecked,
       syncedCount: computed.syncedCount,
       churnRiskCount: computed.churnRiskCount,
