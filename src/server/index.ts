@@ -2,14 +2,28 @@ import { realpathSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.ts";
+import type { MasterKeyInput } from "./crypto.ts";
 import { createDatabase } from "./db.ts";
 import { createDemoState } from "./demo.ts";
+import type { DnsLookupFn, EgressMode } from "./egress.ts";
+import { createDeliveryWorker } from "./worker.ts";
 
 export interface StartServerOptions {
   port?: number;
   hostname?: string;
   dbPath?: string;
   staticDir?: string;
+  fetcher?: typeof fetch;
+  egressMode?: EgressMode;
+  dnsLookup?: DnsLookupFn;
+  masterKey?: MasterKeyInput;
+  syncIngest?: boolean;
+  pollIntervalMs?: number;
+  backoffScheduleMs?: number[];
+  disableJitter?: boolean;
+  maxAttempts?: number;
+  circuitFailureThreshold?: number;
+  circuitCooldownMs?: number;
 }
 
 export async function startServer(options?: StartServerOptions) {
@@ -17,6 +31,19 @@ export async function startServer(options?: StartServerOptions) {
   const hostname = options?.hostname ?? (process.env.HOST ?? "127.0.0.1");
   const db = createDatabase(options?.dbPath);
   const demoState = createDemoState();
+
+  const worker = createDeliveryWorker({
+    db,
+    fetcher: options?.fetcher,
+    egressMode: options?.egressMode,
+    dnsLookup: options?.dnsLookup,
+    pollIntervalMs: options?.pollIntervalMs,
+    backoffScheduleMs: options?.backoffScheduleMs,
+    disableJitter: options?.disableJitter,
+    maxAttempts: options?.maxAttempts,
+    circuitFailureThreshold: options?.circuitFailureThreshold,
+    circuitCooldownMs: options?.circuitCooldownMs,
+  });
 
   let actualPort = port;
   const getBaseUrl = () => {
@@ -28,7 +55,13 @@ export async function startServer(options?: StartServerOptions) {
     db,
     demoState,
     getBaseUrl,
+    fetcher: options?.fetcher,
     staticDir: options?.staticDir,
+    egressMode: options?.egressMode,
+    dnsLookup: options?.dnsLookup,
+    masterKey: options?.masterKey,
+    worker,
+    syncIngest: options?.syncIngest,
   });
 
   const server = await new Promise<ReturnType<typeof serve>>((resolve) => {
@@ -45,15 +78,19 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
+  worker.start();
+
   return {
     app,
     db,
     demoState,
+    worker,
     server,
     port: actualPort,
     hostname,
     baseUrl: getBaseUrl(),
     close: async () => {
+      await worker.stop();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
       });
@@ -70,11 +107,20 @@ if (isMain) {
   const instance = await startServer();
   console.log(`HookLedger API listening on ${instance.baseUrl}`);
 
+  let closing = false;
   const shutdown = async () => {
+    if (closing) {
+      return;
+    }
+    closing = true;
     await instance.close();
     process.exit(0);
   };
 
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => {
+    void shutdown();
+  });
+  process.on("SIGTERM", () => {
+    void shutdown();
+  });
 }

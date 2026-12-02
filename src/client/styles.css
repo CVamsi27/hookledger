@@ -382,10 +382,31 @@ select {
 }
 
 .pill-pending,
+.pill-queued,
+.pill-processing,
 .pill-plan_mismatch {
   background: var(--accent-soft);
   border-color: rgba(56, 189, 248, 0.38);
   color: var(--accent);
+}
+
+.pill-dead_letter,
+.pill-circuit-open {
+  background: var(--rose-soft);
+  border-color: rgba(251, 113, 133, 0.45);
+  color: var(--rose);
+}
+
+.pill-circuit-closed {
+  background: var(--emerald-soft);
+  border-color: rgba(52, 211, 153, 0.35);
+  color: var(--emerald);
+}
+
+.pill-circuit-half_open {
+  background: var(--amber-soft);
+  border-color: rgba(251, 191, 36, 0.38);
+  color: var(--amber);
 }
 
 .pill-provider {
@@ -829,6 +850,71 @@ tr:last-child td {
   font-size: 12px;
   color: var(--text-primary);
   word-break: break-all;
+}
+
+.job-status-box {
+  padding: 10px 12px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.job-meta strong {
+  color: var(--text-primary);
+}
+
+.secret-banner {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.secret-banner-copy {
+  flex: 1 1 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.secret-banner-copy p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.secret-banner-value {
+  padding: 8px 10px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  color: var(--emerald);
+  word-break: break-all;
+}
+
+.secret-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .empty-state {

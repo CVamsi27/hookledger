@@ -1,33 +1,54 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
+import { encryptSecret, getSecretLast4 } from "./crypto.ts";
+import type { MasterKeyInput } from "./crypto.ts";
 import {
+  enqueueDeliveryJob,
+  getDeliveryJobById,
   getEndpointById,
   getEndpointByIngestKey,
+  getEndpointSecondarySecret,
+  getEndpointSecret,
+  getEndpointSnapshotAuthToken,
   getEventAttempts,
   getEventById,
+  getLatestDeliveryJobForEvent,
   listDriftAudits,
   listEndpoints,
   mapEventRow,
+  toEndpointPublicView,
 } from "./db.ts";
 import type { WebhookEventSqlRow } from "./db.ts";
 import { createDemoState, mountDemoRoutes, seedDemoIncident } from "./demo.ts";
 import type { DemoState } from "./demo.ts";
+import {
+  EgressBlockedError,
+  resolveEgressMode,
+  safeOutboundFetch,
+  validateOutboundUrl,
+} from "./egress.ts";
+import type { DnsLookupFn, EgressMode } from "./egress.ts";
 import { forwardEvent } from "./forwarder.ts";
 import {
   buildProviderPayload,
   normalizeBillingEvent,
   signPayload,
-  verifySignature,
+  verifySignatureWithRotation,
 } from "./providers.ts";
 import { runDriftAudit } from "./reconciler.ts";
 import { createStaticMiddleware } from "./static.ts";
+import { createDeliveryWorker } from "./worker.ts";
+import type { DeliveryWorker } from "./worker.ts";
 import {
   PROVIDERS,
   type AppEntitlementRecord,
-  type DeliveryStatus,
+  type DeliveryJobRecord,
+  type NormalizedBillingEvent,
   type Provider,
 } from "../shared/types.ts";
+
+const MAX_INGEST_BODY_BYTES = 1_048_576;
 
 export interface CreateAppOptions {
   db: DatabaseSync;
@@ -35,6 +56,11 @@ export interface CreateAppOptions {
   getBaseUrl?: () => string;
   fetcher?: typeof fetch;
   staticDir?: string;
+  egressMode?: EgressMode;
+  dnsLookup?: DnsLookupFn;
+  masterKey?: MasterKeyInput;
+  worker?: DeliveryWorker;
+  syncIngest?: boolean;
 }
 
 function isValidProvider(value: unknown): value is Provider {
@@ -76,6 +102,66 @@ async function readOptionalJsonBody(c: {
   } catch {
     return null;
   }
+}
+
+async function readBoundedRawBody(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; rawBody: string } | { ok: false }> {
+  const contentLength = request.headers.get("content-length");
+  if (contentLength !== null) {
+    const parsedLength = Number(contentLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      return { ok: false };
+    }
+  }
+
+  const bodyStream = request.body;
+  if (!bodyStream) {
+    return { ok: true, rawBody: "" };
+  }
+
+  const reader = bodyStream.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return {
+    ok: true,
+    rawBody: Buffer.concat(chunks, totalBytes).toString("utf8"),
+  };
+}
+
+function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const record = err as { message?: unknown; errstr?: unknown; errcode?: unknown };
+  if (typeof record.message === "string" && record.message.includes("UNIQUE constraint failed")) {
+    return true;
+  }
+  if (typeof record.errstr === "string" && record.errstr.includes("UNIQUE constraint failed")) {
+    return true;
+  }
+  return record.errcode === 2067 || record.errcode === 19;
 }
 
 function normalizeSnapshotArray(rawPayload: unknown): AppEntitlementRecord[] | null {
@@ -136,6 +222,19 @@ export function createApp(options: CreateAppOptions): Hono {
   const { db } = options;
   const demoState = options.demoState ?? createDemoState();
   const fetcher = options.fetcher ?? fetch;
+  const egressMode = resolveEgressMode(options.egressMode);
+  const dnsLookup = options.dnsLookup;
+  const masterKey = options.masterKey;
+  const syncIngest = options.syncIngest ?? process.env.HOOKLEDGER_SYNC_INGEST === "true";
+  const worker =
+    options.worker ??
+    createDeliveryWorker({
+      db,
+      fetcher,
+      egressMode,
+      dnsLookup,
+    });
+
   const app = new Hono();
 
   function resolveBaseUrl(requestUrl: string): string {
@@ -160,19 +259,28 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Endpoint not found" }, 404);
     }
 
-    // Read raw UTF-8 text before JSON parsing so HMAC checks verify exact bytes.
-    const rawBody = await c.req.text();
+    const bodyRead = await readBoundedRawBody(c.req.raw, MAX_INGEST_BODY_BYTES);
+    if (!bodyRead.ok) {
+      return c.json({ error: "Payload exceeds 1 MiB ingest limit" }, 413);
+    }
+
+    // Preserve exact UTF-8 raw bytes before JSON parsing so HMAC checks remain authentic.
+    const rawBody = bodyRead.rawBody;
     const rawHeaders = c.req.header();
     const headers: Record<string, string> = {};
     for (const [key, value] of Object.entries(rawHeaders)) {
       headers[key.toLowerCase()] = value;
     }
 
-    const sigResult = verifySignature(
+    const primarySecret = getEndpointSecret(db, endpoint, masterKey);
+    const secondarySecret = getEndpointSecondarySecret(endpoint, masterKey);
+    const sigResult = verifySignatureWithRotation(
       endpoint.provider,
       rawBody,
       headers,
-      endpoint.signingSecret,
+      primarySecret,
+      secondarySecret,
+      endpoint.secretRotationExpiresAt,
     );
 
     let parsedBody: unknown = null;
@@ -187,9 +295,10 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Invalid JSON payload" }, 400);
     }
 
-    const normalized = jsonParseFailed
+    const normalized: NormalizedBillingEvent = jsonParseFailed
       ? {
           providerEventId: null,
+          providerCreatedAt: null,
           eventType: "invalid_json",
           customerEmail: null,
           customerId: null,
@@ -201,106 +310,183 @@ export function createApp(options: CreateAppOptions): Hono {
         }
       : normalizeBillingEvent(endpoint.provider, parsedBody);
 
-    let isDuplicate = false;
-    let duplicateOfEventId: string | null = null;
-    if (sigResult.valid && normalized.providerEventId) {
-      const existing = db
-        .prepare(
-          `SELECT id FROM webhook_events
-           WHERE endpoint_id = ?
-             AND provider_event_id = ?
-             AND signature_valid = 1
-             AND is_duplicate = 0
-           LIMIT 1`,
-        )
-        .get(endpoint.id, normalized.providerEventId) as { id: string } | undefined;
-
-      if (existing) {
-        isDuplicate = true;
-        duplicateOfEventId = existing.id;
-      }
-    }
-
     const eventId = `evt_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const createdAt = new Date().toISOString();
-    const initialStatus: DeliveryStatus = !sigResult.valid
-      ? "rejected_signature"
-      : isDuplicate
-        ? "duplicate"
-        : "pending";
-
-    db.prepare(
-      `INSERT INTO webhook_events (
-        id, endpoint_id, provider, provider_event_id, event_type,
-        signature_valid, is_duplicate, customer_email, customer_id,
-        subscription_id, plan_id, billing_status, amount_cents, currency,
-        headers_json, raw_body, delivery_status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      eventId,
-      endpoint.id,
-      endpoint.provider,
-      normalized.providerEventId,
-      normalized.eventType,
-      sigResult.valid ? 1 : 0,
-      isDuplicate ? 1 : 0,
-      normalized.customerEmail,
-      normalized.customerId,
-      normalized.subscriptionId,
-      normalized.planId,
-      normalized.billingStatus,
-      normalized.amountCents,
-      normalized.currency,
-      JSON.stringify(headers),
-      rawBody,
-      initialStatus,
-      createdAt,
-    );
-
-    const insertedEvent = getEventById(db, eventId);
-    if (!insertedEvent) {
-      return c.json({ error: "Failed to persist webhook event" }, 500);
-    }
+    const headersJson = JSON.stringify(headers);
 
     if (!sigResult.valid) {
+      db.prepare(
+        `INSERT INTO webhook_events (
+          id, endpoint_id, provider, provider_event_id, provider_created_at, event_type,
+          signature_valid, is_duplicate, customer_email, customer_id,
+          subscription_id, plan_id, billing_status, amount_cents, currency,
+          headers_json, raw_body, delivery_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'rejected_signature', ?)`,
+      ).run(
+        eventId,
+        endpoint.id,
+        endpoint.provider,
+        normalized.providerEventId,
+        normalized.providerCreatedAt,
+        normalized.eventType,
+        normalized.customerEmail,
+        normalized.customerId,
+        normalized.subscriptionId,
+        normalized.planId,
+        normalized.billingStatus,
+        normalized.amountCents,
+        normalized.currency,
+        headersJson,
+        rawBody,
+        createdAt,
+      );
+
+      const rejectedEvent = getEventById(db, eventId);
+      if (!rejectedEvent) {
+        return c.json({ error: "Failed to persist webhook event" }, 500);
+      }
+
       return c.json(
         {
           ok: false,
           rejected: true,
           reason: sigResult.reason ?? "Signature verification failed",
-          event: insertedEvent,
+          event: rejectedEvent,
         },
         401,
       );
     }
 
+    let isDuplicate = false;
+    let duplicateOfEventId: string | null = null;
+    let queuedJob: DeliveryJobRecord | null = null;
+
+    const insertEventStmt = db.prepare(
+      `INSERT INTO webhook_events (
+        id, endpoint_id, provider, provider_event_id, provider_created_at, event_type,
+        signature_valid, is_duplicate, customer_email, customer_id,
+        subscription_id, plan_id, billing_status, amount_cents, currency,
+        headers_json, raw_body, delivery_status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      try {
+        insertEventStmt.run(
+          eventId,
+          endpoint.id,
+          endpoint.provider,
+          normalized.providerEventId,
+          normalized.providerCreatedAt,
+          normalized.eventType,
+          0,
+          normalized.customerEmail,
+          normalized.customerId,
+          normalized.subscriptionId,
+          normalized.planId,
+          normalized.billingStatus,
+          normalized.amountCents,
+          normalized.currency,
+          headersJson,
+          rawBody,
+          "queued",
+          createdAt,
+        );
+
+        queuedJob = enqueueDeliveryJob(db, {
+          eventId,
+          endpointId: endpoint.id,
+          maxAttempts: worker.maxAttempts,
+          nextRunAt: createdAt,
+          createdAt,
+        });
+      } catch (err) {
+        if (!isUniqueConstraintError(err) || !normalized.providerEventId) {
+          throw err;
+        }
+
+        isDuplicate = true;
+        insertEventStmt.run(
+          eventId,
+          endpoint.id,
+          endpoint.provider,
+          normalized.providerEventId,
+          normalized.providerCreatedAt,
+          normalized.eventType,
+          1,
+          normalized.customerEmail,
+          normalized.customerId,
+          normalized.subscriptionId,
+          normalized.planId,
+          normalized.billingStatus,
+          normalized.amountCents,
+          normalized.currency,
+          headersJson,
+          rawBody,
+          "duplicate",
+          createdAt,
+        );
+
+        const existing = db
+          .prepare(
+            `SELECT id FROM webhook_events
+             WHERE endpoint_id = ?
+               AND provider_event_id = ?
+               AND signature_valid = 1
+               AND is_duplicate = 0
+             LIMIT 1`,
+          )
+          .get(endpoint.id, normalized.providerEventId) as { id: string } | undefined;
+        duplicateOfEventId = existing?.id ?? null;
+      }
+
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+
     if (isDuplicate) {
+      const dupEvent = getEventById(db, eventId);
+      if (!dupEvent) {
+        return c.json({ error: "Failed to persist duplicate webhook event" }, 500);
+      }
       return c.json({
         ok: true,
         duplicate: true,
         duplicateOfEventId,
-        event: insertedEvent,
+        event: dupEvent,
       });
     }
 
-    const forwardResult = await forwardEvent(db, insertedEvent, {
-      targetUrl: endpoint.targetUrl,
-      triggerSource: "initial",
-      fetcher,
-    });
+    if (syncIngest) {
+      await worker.drainDueJobs();
+    } else {
+      worker.kick();
+    }
 
-    return c.json({
-      ok: true,
-      duplicate: false,
-      event: forwardResult.event,
-      attempt: forwardResult.attempt,
-    });
+    const persistedEvent = getEventById(db, eventId);
+    const persistedJob = queuedJob ? getDeliveryJobById(db, queuedJob.id) : null;
+    if (!persistedEvent) {
+      return c.json({ error: "Failed to persist webhook event" }, 500);
+    }
+
+    return c.json(
+      {
+        ok: true,
+        duplicate: false,
+        queued: true,
+        event: persistedEvent,
+        job: persistedJob,
+      },
+      202,
+    );
   });
 
   app.get("/api/endpoints", (c) => {
-    return c.json({
-      endpoints: listEndpoints(db),
-    });
+    const endpoints = listEndpoints(db).map((ep) => toEndpointPublicView(ep, masterKey));
+    return c.json({ endpoints });
   });
 
   app.post("/api/endpoints", async (c) => {
@@ -327,6 +513,15 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "targetUrl must be a valid http:// or https:// URL" }, 400);
     }
 
+    try {
+      await validateOutboundUrl(targetUrl, { egressMode, dnsLookup });
+    } catch (err) {
+      if (err instanceof EgressBlockedError) {
+        return c.json({ error: err.message }, err.statusCode as 400 | 403);
+      }
+      throw err;
+    }
+
     const rawSnapshotUrl = body.snapshotUrl ?? body.snapshot_url;
     let snapshotUrl: string | null = null;
     if (typeof rawSnapshotUrl === "string" && rawSnapshotUrl.trim().length > 0) {
@@ -336,6 +531,14 @@ export function createApp(options: CreateAppOptions): Hono {
           { error: "snapshotUrl must be a valid http:// or https:// URL" },
           400,
         );
+      }
+      try {
+        await validateOutboundUrl(snapshotUrl, { egressMode, dnsLookup });
+      } catch (err) {
+        if (err instanceof EgressBlockedError) {
+          return c.json({ error: err.message }, err.statusCode as 400 | 403);
+        }
+        throw err;
       }
     }
 
@@ -355,24 +558,125 @@ export function createApp(options: CreateAppOptions): Hono {
     const ingestKey = `ing_${randomBytes(12).toString("hex")}`;
     const createdAt = new Date().toISOString();
 
+    const signingSecretEnc = encryptSecret(signingSecret, `${endpointId}:signing_secret`, {
+      masterKey,
+    });
+    const secretLast4 = getSecretLast4(signingSecret);
+    const snapshotAuthTokenEnc = snapshotAuthToken
+      ? encryptSecret(snapshotAuthToken, `${endpointId}:snapshot_auth_token`, { masterKey })
+      : null;
+
     db.prepare(
       `INSERT INTO endpoints (
-        id, name, provider, ingest_key, signing_secret, target_url, snapshot_url, snapshot_auth_token, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, name, provider, ingest_key, signing_secret, signing_secret_enc,
+        secret_last4, target_url, snapshot_url, snapshot_auth_token, snapshot_auth_token_enc,
+        circuit_state, consecutive_failures, created_at
+      ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, NULL, ?, 'closed', 0, ?)`,
     ).run(
       endpointId,
       name,
       body.provider,
       ingestKey,
-      signingSecret,
+      signingSecretEnc,
+      secretLast4,
       targetUrl,
       snapshotUrl,
-      snapshotAuthToken,
+      snapshotAuthTokenEnc,
       createdAt,
     );
 
     const endpoint = getEndpointById(db, endpointId);
-    return c.json({ endpoint }, 201);
+    if (!endpoint) {
+      return c.json({ error: "Failed to persist endpoint" }, 500);
+    }
+
+    return c.json(
+      {
+        endpoint: toEndpointPublicView(endpoint, masterKey),
+        plaintextSigningSecret: signingSecret,
+      },
+      201,
+    );
+  });
+
+  app.post("/api/endpoints/:id/reveal-secret", (c) => {
+    const id = c.req.param("id");
+    const endpoint = getEndpointById(db, id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const signingSecret = getEndpointSecret(db, endpoint, masterKey);
+    return c.json({
+      id: endpoint.id,
+      signingSecret,
+    });
+  });
+
+  app.post("/api/endpoints/:id/rotate-secret", async (c) => {
+    const id = c.req.param("id");
+    const endpoint = getEndpointById(db, id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const rawNewSecret = body.newSigningSecret ?? body.new_signing_secret;
+    const newSigningSecret =
+      typeof rawNewSecret === "string" && rawNewSecret.trim().length > 0
+        ? rawNewSecret.trim()
+        : `whsec_${randomBytes(18).toString("hex")}`;
+
+    const rawOverlap = body.overlapHours ?? body.overlap_hours;
+    const overlapHours = rawOverlap === undefined ? 24 : Number(rawOverlap);
+    if (!Number.isFinite(overlapHours) || overlapHours < 0 || overlapHours > 720) {
+      return c.json({ error: "overlapHours must be between 0 and 720" }, 400);
+    }
+
+    const currentPlaintext = getEndpointSecret(db, endpoint, masterKey);
+    const secondarySigningSecretEnc = encryptSecret(
+      currentPlaintext,
+      `${endpoint.id}:secondary_signing_secret`,
+      { masterKey },
+    );
+    const signingSecretEnc = encryptSecret(
+      newSigningSecret,
+      `${endpoint.id}:signing_secret`,
+      { masterKey },
+    );
+    const secondaryExpiresAt = new Date(Date.now() + overlapHours * 3_600_000).toISOString();
+    const secretLast4 = getSecretLast4(newSigningSecret);
+
+    db.prepare(
+      `UPDATE endpoints
+       SET signing_secret = '',
+           signing_secret_enc = ?,
+           secondary_signing_secret_enc = ?,
+           secret_rotation_expires_at = ?,
+           secret_last4 = ?
+       WHERE id = ?`,
+    ).run(
+      signingSecretEnc,
+      secondarySigningSecretEnc,
+      secondaryExpiresAt,
+      secretLast4,
+      endpoint.id,
+    );
+
+    const updated = getEndpointById(db, endpoint.id);
+    if (!updated) {
+      return c.json({ error: "Failed to update endpoint secret" }, 500);
+    }
+
+    return c.json({
+      endpoint: toEndpointPublicView(updated, masterKey),
+      plaintextSigningSecret: newSigningSecret,
+      secondaryExpiresAt,
+    });
   });
 
   app.delete("/api/endpoints/:id", (c) => {
@@ -406,7 +710,8 @@ export function createApp(options: CreateAppOptions): Hono {
     });
 
     const rawBody = JSON.stringify(payload);
-    const signed = signPayload(endpoint.provider, rawBody, endpoint.signingSecret);
+    const signingSecret = getEndpointSecret(db, endpoint, masterKey);
+    const signed = signPayload(endpoint.provider, rawBody, signingSecret);
     const baseUrl = resolveBaseUrl(c.req.url);
     const ingestUrl = `${baseUrl}/ingest/${endpoint.ingestKey}`;
 
@@ -414,7 +719,9 @@ export function createApp(options: CreateAppOptions): Hono {
       scenario === "invalid_signature"
         ? endpoint.provider === "stripe"
           ? `t=${Math.floor(Date.now() / 1000)},v1=${"0".repeat(64)}`
-          : "0".repeat(64)
+          : endpoint.provider === "paddle"
+            ? `ts=${Math.floor(Date.now() / 1000)};h1=${"0".repeat(64)}`
+            : "0".repeat(64)
         : signed.headerValue;
 
     const response = await fetcher(ingestUrl, {
@@ -427,7 +734,7 @@ export function createApp(options: CreateAppOptions): Hono {
     });
 
     const data = (await response.json()) as Record<string, unknown>;
-    return c.json(data, response.status as 200 | 401 | 500);
+    return c.json(data, response.status as 200 | 202 | 400 | 401 | 413 | 500);
   });
 
   app.get("/api/events", (c) => {
@@ -488,7 +795,8 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Event not found" }, 404);
     }
     const attempts = getEventAttempts(db, event.id);
-    return c.json({ event, attempts });
+    const deliveryJob = getLatestDeliveryJobForEvent(db, event.id);
+    return c.json({ event, attempts, deliveryJob });
   });
 
   app.post("/api/events/:id/replay", async (c) => {
@@ -517,6 +825,16 @@ export function createApp(options: CreateAppOptions): Hono {
       overrideTargetUrl = parsed;
     }
 
+    const resolvedTargetUrl = overrideTargetUrl ?? endpoint.targetUrl;
+    try {
+      await validateOutboundUrl(resolvedTargetUrl, { egressMode, dnsLookup });
+    } catch (err) {
+      if (err instanceof EgressBlockedError) {
+        return c.json({ error: err.message }, err.statusCode as 400 | 403);
+      }
+      throw err;
+    }
+
     const triggerSource =
       typeof body.triggerSource === "string" && body.triggerSource.trim().length > 0
         ? body.triggerSource.trim()
@@ -525,9 +843,11 @@ export function createApp(options: CreateAppOptions): Hono {
           : "manual";
 
     const result = await forwardEvent(db, event, {
-      targetUrl: overrideTargetUrl ?? endpoint.targetUrl,
+      targetUrl: resolvedTargetUrl,
       triggerSource,
       fetcher,
+      egressMode,
+      dnsLookup,
     });
 
     return c.json({
@@ -561,14 +881,23 @@ export function createApp(options: CreateAppOptions): Hono {
         const headers: Record<string, string> = {
           Accept: "application/json",
         };
-        if (endpoint.snapshotAuthToken) {
-          headers.Authorization = `Bearer ${endpoint.snapshotAuthToken}`;
+        const snapshotToken = getEndpointSnapshotAuthToken(endpoint, masterKey);
+        if (snapshotToken) {
+          headers.Authorization = `Bearer ${snapshotToken}`;
         }
-        const response = await fetcher(endpoint.snapshotUrl, {
-          method: "GET",
-          headers,
-          signal: AbortSignal.timeout(10_000),
-        });
+        const response = await safeOutboundFetch(
+          endpoint.snapshotUrl,
+          {
+            method: "GET",
+            headers,
+            signal: AbortSignal.timeout(10_000),
+          },
+          {
+            fetcher,
+            egressMode,
+            dnsLookup,
+          },
+        );
         if (!response.ok) {
           return c.json(
             { error: `Snapshot URL returned HTTP ${response.status}` },
@@ -584,6 +913,9 @@ export function createApp(options: CreateAppOptions): Hono {
           );
         }
       } catch (err) {
+        if (err instanceof EgressBlockedError) {
+          return c.json({ error: err.message }, err.statusCode as 400 | 403);
+        }
         const message = err instanceof Error ? err.message : String(err);
         return c.json({ error: `Failed to fetch snapshotUrl: ${message}` }, 502);
       }
@@ -611,7 +943,18 @@ export function createApp(options: CreateAppOptions): Hono {
 
   app.post("/api/demo/seed", async (c) => {
     const baseUrl = resolveBaseUrl(c.req.url);
-    const result = await seedDemoIncident({ db, demoState, fetcher }, baseUrl);
+    const result = await seedDemoIncident(
+      {
+        db,
+        demoState,
+        fetcher,
+        worker,
+        masterKey,
+        egressMode,
+        dnsLookup,
+      },
+      baseUrl,
+    );
     return c.json(result, 201);
   });
 

@@ -9,8 +9,9 @@ import { startServer } from "../src/server/index.ts";
 import { buildProviderPayload, signPayload } from "../src/server/providers.ts";
 import type {
   DeliveryAttemptRecord,
+  DeliveryJobRecord,
   DriftAuditRecord,
-  EndpointRecord,
+  EndpointPublicView,
   WebhookEventRecord,
 } from "../src/shared/types.ts";
 
@@ -63,7 +64,7 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("creates endpoint, verifies signed ingest, enforces duplicate idempotency, rejects bad sig, and replays", async () => {
+  it("creates endpoint with masked secret, enqueues signed ingest (202), enforces duplicate idempotency, rejects bad sig, and replays", async () => {
     const createRes = await fetch(`${serverInstance.baseUrl}/api/endpoints`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -74,9 +75,14 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       }),
     });
     assert.equal(createRes.status, 201);
-    const { endpoint } = (await createRes.json()) as { endpoint: EndpointRecord };
+    const { endpoint, plaintextSigningSecret } = (await createRes.json()) as {
+      endpoint: EndpointPublicView;
+      plaintextSigningSecret: string;
+    };
     assert.ok(endpoint.ingestKey.startsWith("ing_"));
-    assert.ok(endpoint.signingSecret.startsWith("whsec_"));
+    assert.ok(plaintextSigningSecret.startsWith("whsec_"));
+    assert.match(endpoint.signingSecretMasked, /^whsec_••••/);
+    assert.equal((endpoint as unknown as Record<string, unknown>).signingSecret, undefined);
 
     const payload = buildProviderPayload("stripe", {
       providerEventId: "evt_api_test_01",
@@ -86,9 +92,9 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       amountCents: 4900,
     });
     const rawBody = JSON.stringify(payload);
-    const signed = signPayload("stripe", rawBody, endpoint.signingSecret);
+    const signed = signPayload("stripe", rawBody, plaintextSigningSecret);
 
-    // 1. Valid signed ingest
+    // 1. Valid signed ingest returns 202 Accepted and enqueues delivery job
     const ingestRes = await fetch(`${serverInstance.baseUrl}/ingest/${endpoint.ingestKey}`, {
       method: "POST",
       headers: {
@@ -97,17 +103,33 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
       },
       body: rawBody,
     });
-    assert.equal(ingestRes.status, 200);
+    assert.equal(ingestRes.status, 202);
     const ingestJson = (await ingestRes.json()) as {
       ok: boolean;
       duplicate: boolean;
+      queued: boolean;
       event: WebhookEventRecord;
-      attempt: DeliveryAttemptRecord;
+      job: DeliveryJobRecord;
     };
     assert.equal(ingestJson.ok, true);
     assert.equal(ingestJson.duplicate, false);
-    assert.equal(ingestJson.event.deliveryStatus, "delivered");
-    assert.equal(ingestJson.attempt.httpStatus, 200);
+    assert.equal(ingestJson.queued, true);
+    assert.equal(ingestJson.job.eventId, ingestJson.event.id);
+
+    // Drain async queue deterministically and inspect event + deliveryJob + attempts
+    await serverInstance.worker.drainDueJobs();
+
+    const detailRes = await fetch(`${serverInstance.baseUrl}/api/events/${ingestJson.event.id}`);
+    assert.equal(detailRes.status, 200);
+    const detailJson = (await detailRes.json()) as {
+      event: WebhookEventRecord;
+      attempts: DeliveryAttemptRecord[];
+      deliveryJob: DeliveryJobRecord | null;
+    };
+    assert.equal(detailJson.event.deliveryStatus, "delivered");
+    assert.equal(detailJson.attempts.length, 1);
+    assert.equal(detailJson.attempts[0].httpStatus, 200);
+    assert.equal(detailJson.deliveryJob?.status, "succeeded");
     assert.equal(receivedByDownstream.length, 1);
     assert.equal(receivedByDownstream[0].body, rawBody);
     assert.equal(
@@ -116,7 +138,7 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     );
     assert.equal(receivedByDownstream[0].headers["x-hookledger-attempt"], "1");
 
-    // 2. Duplicate delivery (same providerEventId) is recorded but NOT forwarded again
+    // 2. Duplicate delivery (same providerEventId) is recorded as 200 and NOT forwarded again
     const dupRes = await fetch(`${serverInstance.baseUrl}/ingest/${endpoint.ingestKey}`, {
       method: "POST",
       headers: {
@@ -128,9 +150,11 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     assert.equal(dupRes.status, 200);
     const dupJson = (await dupRes.json()) as {
       duplicate: boolean;
+      duplicateOfEventId: string;
       event: WebhookEventRecord;
     };
     assert.equal(dupJson.duplicate, true);
+    assert.equal(dupJson.duplicateOfEventId, ingestJson.event.id);
     assert.equal(dupJson.event.isDuplicate, true);
     assert.equal(dupJson.event.deliveryStatus, "duplicate");
     assert.equal(receivedByDownstream.length, 1);
@@ -179,12 +203,13 @@ describe("API end-to-end: ingest, idempotency, replay, demo seed & heal", () => 
     });
     assert.equal(seedRes.status, 201);
     const seedData = (await seedRes.json()) as {
-      endpoint: EndpointRecord;
+      endpoint: EndpointPublicView;
       events: WebhookEventRecord[];
       driftAudit: DriftAuditRecord;
     };
 
     assert.equal(seedData.endpoint.name, "Acme SaaS — Stripe Billing");
+    assert.equal((seedData.endpoint as unknown as Record<string, unknown>).signingSecret, undefined);
     assert.equal(seedData.events.length, 7);
     assert.equal(seedData.driftAudit.totalChecked, 5);
     assert.equal(seedData.driftAudit.syncedCount, 3);

@@ -8,7 +8,11 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { promisify } from "node:util";
 import { startServer } from "../src/server/index.ts";
-import type { DriftAuditRecord, EndpointRecord, WebhookEventRecord } from "../src/shared/types.ts";
+import type {
+  DriftAuditRecord,
+  EndpointPublicView,
+  WebhookEventRecord,
+} from "../src/shared/types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -95,7 +99,7 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
       }),
     });
     assert.equal(createRes.status, 201);
-    const { endpoint } = (await createRes.json()) as { endpoint: EndpointRecord };
+    const { endpoint } = (await createRes.json()) as { endpoint: EndpointPublicView };
 
     const testEventRes = await fetch(
       `${serverInstance.baseUrl}/api/endpoints/${endpoint.id}/test-event`,
@@ -109,9 +113,11 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
         }),
       },
     );
-    assert.equal(testEventRes.status, 200);
+    assert.equal(testEventRes.status, 202);
     const { event } = (await testEventRes.json()) as { event: WebhookEventRecord };
-    assert.equal(event.deliveryStatus, "delivered");
+    assert.equal(event.deliveryStatus, "queued");
+
+    await serverInstance.worker.drainDueJobs();
 
     const filteredRes = await fetch(
       `${serverInstance.baseUrl}/api/events?endpointId=${endpoint.id}&provider=razorpay&status=delivered&q=cli@razorpay.test`,
@@ -162,7 +168,7 @@ describe("CLI, static middleware, filtering, test-event, inline drift audit, and
 
     // Seed demo incident via API and verify CLI drift command
     const demoSeed = await fetch(`${serverInstance.baseUrl}/api/demo/seed`, { method: "POST" });
-    const seeded = (await demoSeed.json()) as { endpoint: EndpointRecord };
+    const seeded = (await demoSeed.json()) as { endpoint: EndpointPublicView };
 
     const cliDrift = await execFileAsync(
       process.execPath,

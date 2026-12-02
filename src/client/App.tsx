@@ -2,31 +2,60 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
   PROVIDERS,
+  type CircuitState,
   type DeliveryAttemptRecord,
+  type DeliveryJobRecord,
+  type DeliveryJobStatus,
   type DeliveryStatus,
   type DriftAuditRecord,
   type DriftKind,
-  type EndpointRecord,
+  type EndpointPublicView,
   type Provider,
   type WebhookEventRecord,
 } from "../shared/types.ts";
 
 type ActiveTab = "inbox" | "drift" | "endpoints";
 
+interface OneTimeSecretBanner {
+  endpointId: string;
+  endpointName: string;
+  action: "created" | "rotated";
+  plaintextSigningSecret: string;
+  secondaryExpiresAt?: string | null;
+}
+
 const STATUS_FILTERS: Array<{ value: "all" | DeliveryStatus; label: string }> = [
   { value: "all", label: "All" },
+  { value: "queued", label: "Queued" },
   { value: "delivered", label: "Delivered" },
   { value: "failed", label: "Failed" },
+  { value: "dead_letter", label: "Dead Letter" },
   { value: "rejected_signature", label: "Rejected Signature" },
   { value: "duplicate", label: "Duplicate" },
 ];
 
 const DELIVERY_STATUS_LABELS: Record<DeliveryStatus, string> = {
   pending: "Pending",
+  queued: "Queued",
   delivered: "Delivered",
   failed: "Failed",
+  dead_letter: "Dead Letter",
   rejected_signature: "Rejected Signature",
   duplicate: "Duplicate",
+};
+
+const DELIVERY_JOB_LABELS: Record<DeliveryJobStatus, string> = {
+  queued: "Queued",
+  processing: "Processing",
+  succeeded: "Succeeded",
+  failed_retrying: "Retrying",
+  dead_letter: "Dead Letter (DLQ)",
+};
+
+const CIRCUIT_LABELS: Record<CircuitState, string> = {
+  closed: "Circuit Closed",
+  open: "Circuit Open",
+  half_open: "Circuit Half-Open",
 };
 
 const DRIFT_LABELS: Record<DriftKind, string> = {
@@ -51,6 +80,20 @@ function formatTime(iso: string): string {
     return iso;
   }
   return d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function formatDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso;
+  }
+  return d.toLocaleString([], {
+    month: "short",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
@@ -89,12 +132,13 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>("inbox");
-  const [endpoints, setEndpoints] = useState<EndpointRecord[]>([]);
+  const [endpoints, setEndpoints] = useState<EndpointPublicView[]>([]);
   const [events, setEvents] = useState<WebhookEventRecord[]>([]);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [selectedEventDetail, setSelectedEventDetail] = useState<{
     event: WebhookEventRecord;
     attempts: DeliveryAttemptRecord[];
+    deliveryJob: DeliveryJobRecord | null;
   } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
@@ -109,8 +153,11 @@ export function App() {
   const [epProvider, setEpProvider] = useState<Provider>("stripe");
   const [epTargetUrl, setEpTargetUrl] = useState("");
   const [epSnapshotUrl, setEpSnapshotUrl] = useState("");
+  const [epSnapshotToken, setEpSnapshotToken] = useState("");
   const [epSecret, setEpSecret] = useState("");
-  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, string>>({});
+  const [oneTimeSecretBanner, setOneTimeSecretBanner] =
+    useState<OneTimeSecretBanner | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const [busyKey, setBusyKey] = useState<string | null>(null);
@@ -120,7 +167,7 @@ export function App() {
   } | null>(null);
 
   const loadEndpoints = useCallback(async () => {
-    const data = await apiJson<{ endpoints: EndpointRecord[] }>("/api/endpoints");
+    const data = await apiJson<{ endpoints: EndpointPublicView[] }>("/api/endpoints");
     setEndpoints(data.endpoints);
     setSelectedDriftEndpointId((prev) => {
       if (prev && data.endpoints.some((ep) => ep.id === prev)) {
@@ -165,6 +212,7 @@ export function App() {
       const detail = await apiJson<{
         event: WebhookEventRecord;
         attempts: DeliveryAttemptRecord[];
+        deliveryJob: DeliveryJobRecord | null;
       }>(`/api/events/${encodeURIComponent(eventId)}`);
       setSelectedEventDetail(detail);
     } catch {
@@ -211,6 +259,30 @@ export function App() {
     }
   }, [loadDriftAudits, selectedDriftEndpointId]);
 
+  // Poll briefly while any event is actively queued or processing in the background worker.
+  useEffect(() => {
+    const hasQueuedEvents =
+      events.some((ev) => ev.deliveryStatus === "queued") ||
+      selectedEventDetail?.deliveryJob?.status === "queued" ||
+      selectedEventDetail?.deliveryJob?.status === "processing";
+
+    if (!hasQueuedEvents) {
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      void Promise.all([
+        loadEvents(),
+        loadEndpoints(),
+        selectedEventId ? loadEventDetail(selectedEventId) : Promise.resolve(),
+      ]).catch(() => {
+        // Ignore transient poll errors.
+      });
+    }, 600);
+
+    return () => clearTimeout(timer);
+  }, [events, loadEndpoints, loadEventDetail, loadEvents, selectedEventDetail, selectedEventId]);
+
   const handleCopy = async (key: string, value: string) => {
     try {
       await navigator.clipboard.writeText(value);
@@ -228,7 +300,7 @@ export function App() {
     setBannerNotice(null);
     try {
       const result = await apiJson<{
-        endpoint: EndpointRecord;
+        endpoint: EndpointPublicView;
         events: WebhookEventRecord[];
         driftAudit: DriftAuditRecord;
       }>("/api/demo/seed", { method: "POST" });
@@ -283,7 +355,7 @@ export function App() {
         body: JSON.stringify(opts),
       });
 
-      await Promise.all([loadEvents(), loadEventDetail(eventId)]);
+      await Promise.all([loadEvents(), loadEndpoints(), loadEventDetail(eventId)]);
       setBannerNotice({
         kind: res.ok ? "info" : "error",
         text: res.ok
@@ -387,7 +459,10 @@ export function App() {
     setBusyKey("create-endpoint");
     setBannerNotice(null);
     try {
-      const data = await apiJson<{ endpoint: EndpointRecord }>("/api/endpoints", {
+      const data = await apiJson<{
+        endpoint: EndpointPublicView;
+        plaintextSigningSecret: string;
+      }>("/api/endpoints", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -395,18 +470,98 @@ export function App() {
           provider: epProvider,
           targetUrl: epTargetUrl,
           snapshotUrl: epSnapshotUrl || undefined,
+          snapshotAuthToken: epSnapshotToken || undefined,
           signingSecret: epSecret || undefined,
         }),
       });
       setEpName("");
       setEpTargetUrl("");
       setEpSnapshotUrl("");
+      setEpSnapshotToken("");
       setEpSecret("");
+      setOneTimeSecretBanner({
+        endpointId: data.endpoint.id,
+        endpointName: data.endpoint.name,
+        action: "created",
+        plaintextSigningSecret: data.plaintextSigningSecret,
+      });
       await loadEndpoints();
       setSelectedDriftEndpointId(data.endpoint.id);
       setBannerNotice({
         kind: "info",
         text: `Endpoint "${data.endpoint.name}" created with ingest key ${data.endpoint.ingestKey}.`,
+      });
+    } catch (err) {
+      setBannerNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRevealSecret = async (endpointId: string) => {
+    if (revealedSecrets[endpointId]) {
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[endpointId];
+        return next;
+      });
+      return;
+    }
+
+    setBusyKey(`reveal:${endpointId}`);
+    setBannerNotice(null);
+    try {
+      const data = await apiJson<{ id: string; signingSecret: string }>(
+        `/api/endpoints/${encodeURIComponent(endpointId)}/reveal-secret`,
+        { method: "POST" },
+      );
+      setRevealedSecrets((prev) => ({
+        ...prev,
+        [endpointId]: data.signingSecret,
+      }));
+    } catch (err) {
+      setBannerNotice({
+        kind: "error",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRotateSecret = async (endpointId: string) => {
+    setBusyKey(`rotate:${endpointId}`);
+    setBannerNotice(null);
+    try {
+      const data = await apiJson<{
+        endpoint: EndpointPublicView;
+        plaintextSigningSecret: string;
+        secondaryExpiresAt: string;
+      }>(`/api/endpoints/${encodeURIComponent(endpointId)}/rotate-secret`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ overlapHours: 24 }),
+      });
+
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[endpointId];
+        return next;
+      });
+      setOneTimeSecretBanner({
+        endpointId: data.endpoint.id,
+        endpointName: data.endpoint.name,
+        action: "rotated",
+        plaintextSigningSecret: data.plaintextSigningSecret,
+        secondaryExpiresAt: data.secondaryExpiresAt,
+      });
+      await loadEndpoints();
+      setBannerNotice({
+        kind: "info",
+        text: `Rotated signing secret for "${data.endpoint.name}" with a 24h dual-secret overlap window.`,
       });
     } catch (err) {
       setBannerNotice({
@@ -424,7 +579,7 @@ export function App() {
     try {
       const res = await apiJson<{
         event: WebhookEventRecord;
-        attempt?: DeliveryAttemptRecord;
+        job?: DeliveryJobRecord | null;
       }>(`/api/endpoints/${encodeURIComponent(endpointId)}/test-event`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -432,9 +587,13 @@ export function App() {
       });
       await loadEvents();
       setSelectedEventId(res.event.id);
+      await loadEventDetail(res.event.id);
       setBannerNotice({
-        kind: res.event.deliveryStatus === "delivered" ? "info" : "error",
-        text: `Sent signed test event (${res.event.eventType}) → ${res.event.deliveryStatus}.`,
+        kind:
+          res.event.deliveryStatus === "delivered" || res.event.deliveryStatus === "queued"
+            ? "info"
+            : "error",
+        text: `Sent signed test event (${res.event.eventType}) → ${DELIVERY_STATUS_LABELS[res.event.deliveryStatus]}.`,
       });
     } catch (err) {
       setBannerNotice({
@@ -453,6 +612,14 @@ export function App() {
       await apiJson(`/api/endpoints/${encodeURIComponent(endpointId)}`, {
         method: "DELETE",
       });
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[endpointId];
+        return next;
+      });
+      if (oneTimeSecretBanner?.endpointId === endpointId) {
+        setOneTimeSecretBanner(null);
+      }
       await Promise.all([loadEndpoints(), loadEvents()]);
       setBannerNotice({ kind: "info", text: `Deleted endpoint "${name}".` });
     } catch (err) {
@@ -466,7 +633,10 @@ export function App() {
   };
 
   const failedEventCount = useMemo(
-    () => events.filter((ev) => ev.deliveryStatus === "failed").length,
+    () =>
+      events.filter(
+        (ev) => ev.deliveryStatus === "failed" || ev.deliveryStatus === "dead_letter",
+      ).length,
     [events],
   );
 
@@ -501,7 +671,7 @@ export function App() {
             Events <strong>{events.length}</strong>
           </span>
           <span className="metric-chip">
-            Failed <strong>{failedEventCount}</strong>
+            Failed / DLQ <strong>{failedEventCount}</strong>
           </span>
         </div>
       </header>
@@ -686,8 +856,8 @@ export function App() {
               {!selectedEventDetail ? (
                 <div className="empty-state">
                   <strong>Select an event to inspect</strong>
-                  View parsed billing attributes, delivery timeline, raw headers, and replay
-                  controls.
+                  View parsed billing attributes, delivery queue status, delivery timeline, raw
+                  headers, and replay controls.
                 </div>
               ) : (
                 <div className="inspector-body">
@@ -737,6 +907,53 @@ export function App() {
                       </div>
                     </div>
                   </div>
+
+                  {selectedEventDetail.deliveryJob && (
+                    <div className="job-status-box">
+                      <div className="attempt-top">
+                        <span className="section-heading" style={{ margin: 0 }}>
+                          Delivery Queue &amp; Retry Job
+                        </span>
+                        <span
+                          className={`pill pill-${
+                            selectedEventDetail.deliveryJob.status === "succeeded"
+                              ? "delivered"
+                              : selectedEventDetail.deliveryJob.status === "failed_retrying"
+                                ? "failed"
+                                : selectedEventDetail.deliveryJob.status
+                          }`}
+                        >
+                          {DELIVERY_JOB_LABELS[selectedEventDetail.deliveryJob.status]}
+                        </span>
+                      </div>
+                      <div className="job-meta mono">
+                        <span>
+                          Job: <strong>{selectedEventDetail.deliveryJob.id}</strong>
+                        </span>
+                        <span>
+                          Attempts:{" "}
+                          <strong>
+                            {selectedEventDetail.deliveryJob.attemptCount} /{" "}
+                            {selectedEventDetail.deliveryJob.maxAttempts}
+                          </strong>
+                        </span>
+                        {(selectedEventDetail.deliveryJob.status === "queued" ||
+                          selectedEventDetail.deliveryJob.status === "failed_retrying") && (
+                          <span>
+                            Next Run:{" "}
+                            <strong>
+                              {formatDateTime(selectedEventDetail.deliveryJob.nextRunAt)}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+                      {selectedEventDetail.deliveryJob.lastError && (
+                        <div className="attempt-error">
+                          Last Error: {selectedEventDetail.deliveryJob.lastError}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="replay-box">
                     <div className="replay-row">
@@ -789,7 +1006,7 @@ export function App() {
                     </h3>
                     {selectedEventDetail.attempts.length === 0 ? (
                       <div className="attempt-card">
-                        No outbound delivery attempts recorded (event was{" "}
+                        No outbound delivery attempts recorded (event is{" "}
                         <span className="mono">{selectedEventDetail.event.deliveryStatus}</span>).
                       </div>
                     ) : (
@@ -993,188 +1210,280 @@ export function App() {
       )}
 
       {activeTab === "endpoints" && (
-        <section className="endpoints-grid">
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Create Webhook Endpoint</h2>
-            </div>
-            <form className="form-stack" onSubmit={handleCreateEndpoint}>
-              <div className="field">
-                <label htmlFor="ep-name">Endpoint Name</label>
-                <input
-                  id="ep-name"
-                  className="input"
-                  required
-                  placeholder="Production Stripe Billing"
-                  value={epName}
-                  onChange={(e) => setEpName(e.target.value)}
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="ep-provider">Billing Provider</label>
-                <select
-                  id="ep-provider"
-                  className="select"
-                  value={epProvider}
-                  onChange={(e) => setEpProvider(e.target.value as Provider)}
-                >
-                  {PROVIDERS.map((provider) => (
-                    <option key={provider} value={provider}>
-                      {provider}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="field">
-                <label htmlFor="ep-target">Target Webhook URL</label>
-                <input
-                  id="ep-target"
-                  type="url"
-                  className="input mono"
-                  required
-                  placeholder="https://api.myapp.com/webhooks/stripe"
-                  value={epTargetUrl}
-                  onChange={(e) => setEpTargetUrl(e.target.value)}
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="ep-snapshot">Entitlement Snapshot URL (optional)</label>
-                <input
-                  id="ep-snapshot"
-                  type="url"
-                  className="input mono"
-                  placeholder="https://api.myapp.com/internal/entitlements"
-                  value={epSnapshotUrl}
-                  onChange={(e) => setEpSnapshotUrl(e.target.value)}
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="ep-secret">Signing Secret (auto-generated if blank)</label>
-                <input
-                  id="ep-secret"
-                  className="input mono"
-                  placeholder="whsec_..."
-                  value={epSecret}
-                  onChange={(e) => setEpSecret(e.target.value)}
-                />
-              </div>
-
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={busyKey === "create-endpoint"}
-              >
-                {busyKey === "create-endpoint" ? "Creating…" : "Create Endpoint"}
-              </button>
-            </form>
-          </div>
-
-          <div className="endpoint-cards">
-            {endpoints.length === 0 ? (
-              <div className="panel">
-                <div className="empty-state">
-                  <strong>No endpoints configured</strong>
-                  Create an endpoint on the left or click Load Realistic Billing Incident to explore
-                  a live billing scenario.
+        <section>
+          {oneTimeSecretBanner && (
+            <div className="secret-banner" role="status">
+              <div className="secret-banner-copy">
+                <strong>
+                  {oneTimeSecretBanner.action === "created"
+                    ? `One-Time Signing Secret for "${oneTimeSecretBanner.endpointName}"`
+                    : `New Rotated Signing Secret for "${oneTimeSecretBanner.endpointName}"`}
+                </strong>
+                <p>
+                  Copy this signing secret now. Server listings return only masked values (
+                  {oneTimeSecretBanner.secondaryExpiresAt
+                    ? `previous secret remains valid until ${formatDateTime(oneTimeSecretBanner.secondaryExpiresAt)}`
+                    : "AES-256-GCM encrypted at rest"}
+                  ).
+                </p>
+                <div className="secret-banner-value mono">
+                  {oneTimeSecretBanner.plaintextSigningSecret}
                 </div>
               </div>
-            ) : (
-              endpoints.map((ep) => {
-                const ingestUrl = `${window.location.origin}/ingest/${ep.ingestKey}`;
-                const secretVisible = Boolean(revealedSecrets[ep.id]);
-                const maskedSecret = `${ep.signingSecret.slice(0, 8)}••••••••••••`;
+              <div className="secret-banner-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() =>
+                    handleCopy(
+                      "one-time-secret",
+                      oneTimeSecretBanner.plaintextSigningSecret,
+                    )
+                  }
+                >
+                  {copiedId === "one-time-secret" ? "Copied" : "Copy Secret"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setOneTimeSecretBanner(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
 
-                return (
-                  <article key={ep.id} className="endpoint-card">
-                    <div className="endpoint-card-top">
-                      <div>
-                        <div className="endpoint-name-row">
-                          <span className="pill pill-provider">{ep.provider}</span>
-                          <h3 className="endpoint-name">{ep.name}</h3>
+          <div className="endpoints-grid">
+            <div className="panel">
+              <div className="panel-header">
+                <h2 className="panel-title">Create Webhook Endpoint</h2>
+              </div>
+              <form className="form-stack" onSubmit={handleCreateEndpoint}>
+                <div className="field">
+                  <label htmlFor="ep-name">Endpoint Name</label>
+                  <input
+                    id="ep-name"
+                    className="input"
+                    required
+                    placeholder="Production Stripe Billing"
+                    value={epName}
+                    onChange={(e) => setEpName(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ep-provider">Billing Provider</label>
+                  <select
+                    id="ep-provider"
+                    className="select"
+                    value={epProvider}
+                    onChange={(e) => setEpProvider(e.target.value as Provider)}
+                  >
+                    {PROVIDERS.map((provider) => (
+                      <option key={provider} value={provider}>
+                        {provider}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ep-target">Target Webhook URL</label>
+                  <input
+                    id="ep-target"
+                    type="url"
+                    className="input mono"
+                    required
+                    placeholder="https://api.myapp.com/webhooks/stripe"
+                    value={epTargetUrl}
+                    onChange={(e) => setEpTargetUrl(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ep-snapshot">Entitlement Snapshot URL (optional)</label>
+                  <input
+                    id="ep-snapshot"
+                    type="url"
+                    className="input mono"
+                    placeholder="https://api.myapp.com/internal/entitlements"
+                    value={epSnapshotUrl}
+                    onChange={(e) => setEpSnapshotUrl(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ep-snapshot-token">
+                    Snapshot Bearer Token (optional, encrypted at rest)
+                  </label>
+                  <input
+                    id="ep-snapshot-token"
+                    className="input mono"
+                    placeholder="tok_snapshot_..."
+                    value={epSnapshotToken}
+                    onChange={(e) => setEpSnapshotToken(e.target.value)}
+                  />
+                </div>
+
+                <div className="field">
+                  <label htmlFor="ep-secret">Signing Secret (auto-generated if blank)</label>
+                  <input
+                    id="ep-secret"
+                    className="input mono"
+                    placeholder="whsec_..."
+                    value={epSecret}
+                    onChange={(e) => setEpSecret(e.target.value)}
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={busyKey === "create-endpoint"}
+                >
+                  {busyKey === "create-endpoint" ? "Creating…" : "Create Endpoint"}
+                </button>
+              </form>
+            </div>
+
+            <div className="endpoint-cards">
+              {endpoints.length === 0 ? (
+                <div className="panel">
+                  <div className="empty-state">
+                    <strong>No endpoints configured</strong>
+                    Create an endpoint on the left or click Load Realistic Billing Incident to
+                    explore a live billing scenario.
+                  </div>
+                </div>
+              ) : (
+                endpoints.map((ep) => {
+                  const ingestUrl = `${window.location.origin}/ingest/${ep.ingestKey}`;
+                  const revealedValue = revealedSecrets[ep.id];
+                  const secretVisible = Boolean(revealedValue);
+
+                  return (
+                    <article key={ep.id} className="endpoint-card">
+                      <div className="endpoint-card-top">
+                        <div>
+                          <div className="endpoint-name-row">
+                            <span className="pill pill-provider">{ep.provider}</span>
+                            <h3 className="endpoint-name">{ep.name}</h3>
+                            <span className={`pill pill-circuit-${ep.circuitState}`}>
+                              {CIRCUIT_LABELS[ep.circuitState]}
+                              {ep.consecutiveFailures > 0
+                                ? ` (${ep.consecutiveFailures} failures)`
+                                : ""}
+                            </span>
+                            {ep.hasSecondarySecret && (
+                              <span className="pill pill-queued">Dual-Secret Overlap</span>
+                            )}
+                            {ep.hasSnapshotAuthToken && (
+                              <span className="pill pill-provider">Snapshot Auth Set</span>
+                            )}
+                          </div>
+                          <div className="cell-sub mono">{ep.id}</div>
                         </div>
-                        <div className="cell-sub mono">{ep.id}</div>
-                      </div>
-                      <div className="endpoint-card-actions">
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busyKey === `test:${ep.id}`}
-                          onClick={() => handleSendTestEvent(ep.id)}
-                        >
-                          {busyKey === `test:${ep.id}` ? "Sending…" : "Send Signed Test Event"}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-danger"
-                          disabled={busyKey === `delete:${ep.id}`}
-                          onClick={() => handleDeleteEndpoint(ep.id, ep.name)}
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="endpoint-detail-rows">
-                      <div className="endpoint-detail-row">
-                        <span className="endpoint-detail-key">Ingest URL</span>
-                        <span className="endpoint-detail-val">{ingestUrl}</span>
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => handleCopy(`ingest:${ep.id}`, ingestUrl)}
-                        >
-                          {copiedId === `ingest:${ep.id}` ? "Copied" : "Copy"}
-                        </button>
+                        <div className="endpoint-card-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busyKey === `test:${ep.id}`}
+                            onClick={() => handleSendTestEvent(ep.id)}
+                          >
+                            {busyKey === `test:${ep.id}` ? "Sending…" : "Send Signed Test Event"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busyKey === `rotate:${ep.id}`}
+                            onClick={() => handleRotateSecret(ep.id)}
+                          >
+                            {busyKey === `rotate:${ep.id}`
+                              ? "Rotating…"
+                              : "Rotate Secret (24h Overlap)"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={busyKey === `delete:${ep.id}`}
+                            onClick={() => handleDeleteEndpoint(ep.id, ep.name)}
+                          >
+                            Delete
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="endpoint-detail-row">
-                        <span className="endpoint-detail-key">Target URL</span>
-                        <span className="endpoint-detail-val">{ep.targetUrl}</span>
-                      </div>
-
-                      {ep.snapshotUrl && (
+                      <div className="endpoint-detail-rows">
                         <div className="endpoint-detail-row">
-                          <span className="endpoint-detail-key">Snapshot URL</span>
-                          <span className="endpoint-detail-val">{ep.snapshotUrl}</span>
+                          <span className="endpoint-detail-key">Ingest URL</span>
+                          <span className="endpoint-detail-val">{ingestUrl}</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => handleCopy(`ingest:${ep.id}`, ingestUrl)}
+                          >
+                            {copiedId === `ingest:${ep.id}` ? "Copied" : "Copy"}
+                          </button>
                         </div>
-                      )}
 
-                      <div className="endpoint-detail-row">
-                        <span className="endpoint-detail-key">Signing Secret</span>
-                        <span className="endpoint-detail-val">
-                          {secretVisible ? ep.signingSecret : maskedSecret}
-                        </span>
-                        <div style={{ display: "flex", gap: "6px" }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() =>
-                              setRevealedSecrets((prev) => ({
-                                ...prev,
-                                [ep.id]: !prev[ep.id],
-                              }))
-                            }
-                          >
-                            {secretVisible ? "Hide" : "Reveal"}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => handleCopy(`secret:${ep.id}`, ep.signingSecret)}
-                          >
-                            {copiedId === `secret:${ep.id}` ? "Copied" : "Copy"}
-                          </button>
+                        <div className="endpoint-detail-row">
+                          <span className="endpoint-detail-key">Target URL</span>
+                          <span className="endpoint-detail-val">{ep.targetUrl}</span>
                         </div>
+
+                        {ep.snapshotUrl && (
+                          <div className="endpoint-detail-row">
+                            <span className="endpoint-detail-key">Snapshot URL</span>
+                            <span className="endpoint-detail-val">{ep.snapshotUrl}</span>
+                          </div>
+                        )}
+
+                        <div className="endpoint-detail-row">
+                          <span className="endpoint-detail-key">Signing Secret</span>
+                          <span className="endpoint-detail-val">
+                            {secretVisible ? revealedValue : ep.signingSecretMasked}
+                          </span>
+                          <div style={{ display: "flex", gap: "6px" }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busyKey === `reveal:${ep.id}`}
+                              onClick={() => handleRevealSecret(ep.id)}
+                            >
+                              {busyKey === `reveal:${ep.id}`
+                                ? "Loading…"
+                                : secretVisible
+                                  ? "Hide Secret"
+                                  : "Reveal Secret"}
+                            </button>
+                            {secretVisible && revealedValue && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => handleCopy(`secret:${ep.id}`, revealedValue)}
+                              >
+                                {copiedId === `secret:${ep.id}` ? "Copied" : "Copy"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {ep.hasSecondarySecret && ep.secretRotationExpiresAt && (
+                          <div className="endpoint-detail-row">
+                            <span className="endpoint-detail-key">Overlap Window</span>
+                            <span className="endpoint-detail-val">
+                              Previous signing secret remains accepted until{" "}
+                              {formatDateTime(ep.secretRotationExpiresAt)}
+                            </span>
+                          </div>
+                        )}
                       </div>
-                    </div>
-                  </article>
-                );
-              })
-            )}
+                    </article>
+                  );
+                })
+              )}
+            </div>
           </div>
         </section>
       )}

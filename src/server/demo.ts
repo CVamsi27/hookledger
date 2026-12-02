@@ -1,14 +1,19 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Hono } from "hono";
-import { getEndpointById, mapEventRow } from "./db.ts";
+import { encryptSecret, getSecretLast4 } from "./crypto.ts";
+import type { MasterKeyInput } from "./crypto.ts";
+import { getEndpointById, mapEventRow, toEndpointPublicView } from "./db.ts";
 import type { WebhookEventSqlRow } from "./db.ts";
+import type { DnsLookupFn, EgressMode } from "./egress.ts";
 import { buildProviderPayload, normalizeBillingEvent, signPayload } from "./providers.ts";
 import { runDriftAudit } from "./reconciler.ts";
+import { createDeliveryWorker } from "./worker.ts";
+import type { DeliveryWorker } from "./worker.ts";
 import type {
   AppEntitlementRecord,
   DriftAuditRecord,
-  EndpointRecord,
+  EndpointPublicView,
   Provider,
   WebhookEventRecord,
 } from "../shared/types.ts";
@@ -27,10 +32,14 @@ export interface DemoSeedContext {
   db: DatabaseSync;
   demoState: DemoState;
   fetcher?: typeof fetch;
+  worker?: DeliveryWorker;
+  masterKey?: MasterKeyInput;
+  egressMode?: EgressMode;
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface DemoSeedResult {
-  endpoint: EndpointRecord;
+  endpoint: EndpointPublicView;
   events: WebhookEventRecord[];
   driftAudit: DriftAuditRecord;
 }
@@ -153,23 +162,29 @@ export async function seedDemoIncident(
   const endpointId = `ep_${randomUUID().replace(/-/g, "").slice(0, 14)}`;
   const ingestKey = `ing_demo_${randomBytes(6).toString("hex")}`;
   const signingSecret = `whsec_demo_${randomBytes(12).toString("hex")}`;
+  const signingSecretEnc = encryptSecret(signingSecret, `${endpointId}:signing_secret`, {
+    masterKey: context.masterKey,
+  });
+  const secretLast4 = getSecretLast4(signingSecret);
   const targetUrl = `${normalizedBase}/demo/saas/webhook`;
   const snapshotUrl = `${normalizedBase}/demo/saas/entitlements`;
   const createdAt = new Date().toISOString();
 
   db.prepare(
     `INSERT INTO endpoints (
-      id, name, provider, ingest_key, signing_secret, target_url, snapshot_url, snapshot_auth_token, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, name, provider, ingest_key, signing_secret, signing_secret_enc,
+      secret_last4, target_url, snapshot_url, snapshot_auth_token,
+      circuit_state, consecutive_failures, created_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, NULL, 'closed', 0, ?)`,
   ).run(
     endpointId,
     "Acme SaaS — Stripe Billing",
     "stripe",
     ingestKey,
-    signingSecret,
+    signingSecretEnc,
+    secretLast4,
     targetUrl,
     snapshotUrl,
-    null,
     createdAt,
   );
 
@@ -293,6 +308,17 @@ export async function seedDemoIncident(
   // Send 1 duplicate delivery for evt_demo_sync_01 (idempotent no-forward).
   await sendSignedStripeEvent(fetcher, ingestUrl, signingSecret, syncedNorthstarPayload);
 
+  // Drain all queued delivery jobs so initial successes and failures are persisted before drift audit.
+  const worker =
+    context.worker ??
+    createDeliveryWorker({
+      db,
+      fetcher,
+      egressMode: context.egressMode,
+      dnsLookup: context.dnsLookup,
+    });
+  await worker.drainDueJobs();
+
   // Fetch live snapshot from /demo/saas/entitlements and run the Drift Audit.
   const snapshotResponse = await fetcher(snapshotUrl);
   if (!snapshotResponse.ok) {
@@ -312,7 +338,7 @@ export async function seedDemoIncident(
     .all(endpoint.id) as unknown as WebhookEventSqlRow[];
 
   return {
-    endpoint,
+    endpoint: toEndpointPublicView(endpoint, context.masterKey),
     events: eventRows.map(mapEventRow),
     driftAudit,
   };

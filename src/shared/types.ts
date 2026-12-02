@@ -10,13 +10,26 @@ export type Provider = (typeof PROVIDERS)[number];
 
 export const DELIVERY_STATUSES = [
   "pending",
+  "queued",
   "delivered",
   "failed",
+  "dead_letter",
   "rejected_signature",
   "duplicate",
 ] as const;
 
 export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
+
+export const CIRCUIT_STATES = ["closed", "open", "half_open"] as const;
+
+export type CircuitState = (typeof CIRCUIT_STATES)[number];
+
+export type DeliveryJobStatus =
+  | "queued"
+  | "processing"
+  | "succeeded"
+  | "failed_retrying"
+  | "dead_letter";
 
 export const DRIFT_KINDS = [
   "synced",
@@ -33,9 +46,34 @@ export interface EndpointRecord {
   provider: Provider;
   ingestKey: string;
   signingSecret: string;
+  signingSecretEnc: string | null;
+  secondarySigningSecretEnc: string | null;
+  secretRotationExpiresAt: string | null;
+  secretLast4: string | null;
   targetUrl: string;
   snapshotUrl: string | null;
   snapshotAuthToken: string | null;
+  snapshotAuthTokenEnc: string | null;
+  circuitState: CircuitState;
+  consecutiveFailures: number;
+  circuitOpenedAt: string | null;
+  createdAt: string;
+}
+
+export interface EndpointPublicView {
+  id: string;
+  name: string;
+  provider: Provider;
+  ingestKey: string;
+  signingSecretMasked: string;
+  hasSecondarySecret: boolean;
+  secretRotationExpiresAt: string | null;
+  targetUrl: string;
+  snapshotUrl: string | null;
+  hasSnapshotAuthToken: boolean;
+  circuitState: CircuitState;
+  consecutiveFailures: number;
+  circuitOpenedAt: string | null;
   createdAt: string;
 }
 
@@ -44,6 +82,7 @@ export interface WebhookEventRecord {
   endpointId: string;
   provider: Provider;
   providerEventId: string | null;
+  providerCreatedAt: string | null;
   eventType: string;
   signatureValid: boolean;
   isDuplicate: boolean;
@@ -58,6 +97,21 @@ export interface WebhookEventRecord {
   rawBody: string;
   deliveryStatus: DeliveryStatus;
   createdAt: string;
+}
+
+export interface DeliveryJobRecord {
+  id: string;
+  eventId: string;
+  endpointId: string;
+  status: DeliveryJobStatus;
+  attemptCount: number;
+  maxAttempts: number;
+  nextRunAt: string;
+  lockedBy: string | null;
+  lockedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface DeliveryAttemptRecord {
@@ -116,6 +170,7 @@ export interface ProviderEntitlement {
 
 export interface NormalizedBillingEvent {
   providerEventId: string | null;
+  providerCreatedAt: string | null;
   eventType: string;
   customerEmail: string | null;
   customerId: string | null;

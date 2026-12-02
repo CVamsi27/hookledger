@@ -5,6 +5,7 @@ import {
   normalizeBillingEvent,
   signPayload,
   verifySignature,
+  verifySignatureWithRotation,
 } from "../src/server/providers.ts";
 
 describe("providers: HMAC signing & verification", () => {
@@ -99,22 +100,108 @@ describe("providers: HMAC signing & verification", () => {
     assert.equal(verifySignature("lemonsqueezy", rawBody, {}, secret).valid, false);
   });
 
-  it("verifies Paddle and Generic signatures via X-HookLedger-Signature", () => {
+  it("verifies native Paddle-Signature (ts=...;h1=...) with timestamp tolerance", () => {
+    const secret = "pdl_ntfset_secret_123";
+    const rawBody = JSON.stringify(buildProviderPayload("paddle"));
+    const now = 1_750_000_000;
+    const signed = signPayload("paddle", rawBody, secret, now);
+
+    assert.equal(signed.headerName, "Paddle-Signature");
+    assert.match(signed.headerValue, /^ts=1750000000;h1=[0-9a-f]{64}$/);
+
+    const valid = verifySignature("paddle", rawBody, { [signed.headerName]: signed.headerValue }, secret, {
+      nowSeconds: now + 30,
+      toleranceSeconds: 300,
+    });
+    assert.equal(valid.valid, true);
+
+    const tampered = verifySignature(
+      "paddle",
+      `${rawBody} `,
+      { "paddle-signature": signed.headerValue },
+      secret,
+      { nowSeconds: now + 30 },
+    );
+    assert.equal(tampered.valid, false);
+    assert.match(tampered.reason ?? "", /Invalid Paddle signature/);
+
+    const expired = verifySignature("paddle", rawBody, { [signed.headerName]: signed.headerValue }, secret, {
+      nowSeconds: now + 301,
+      toleranceSeconds: 300,
+    });
+    assert.equal(expired.valid, false);
+    assert.match(expired.reason ?? "", /expired/i);
+
+    const missing = verifySignature("paddle", rawBody, {}, secret);
+    assert.equal(missing.valid, false);
+    assert.match(missing.reason ?? "", /Missing Paddle-Signature/);
+  });
+
+  it("verifies Generic signatures via X-HookLedger-Signature", () => {
     const secret = "hl_secret_999";
-    for (const provider of ["paddle", "generic"] as const) {
-      const rawBody = JSON.stringify(buildProviderPayload(provider));
-      const signed = signPayload(provider, rawBody, secret);
-      assert.equal(signed.headerName, "X-HookLedger-Signature");
-      assert.equal(
-        verifySignature(provider, rawBody, { [signed.headerName]: signed.headerValue }, secret)
-          .valid,
-        true,
-      );
-      assert.equal(
-        verifySignature(provider, rawBody, { [signed.headerName]: "0000" }, secret).valid,
-        false,
-      );
-    }
+    const rawBody = JSON.stringify(buildProviderPayload("generic"));
+    const signed = signPayload("generic", rawBody, secret);
+    assert.equal(signed.headerName, "X-HookLedger-Signature");
+    assert.equal(
+      verifySignature("generic", rawBody, { [signed.headerName]: signed.headerValue }, secret)
+        .valid,
+      true,
+    );
+    assert.equal(
+      verifySignature("generic", rawBody, { [signed.headerName]: `sha256=${signed.headerValue}` }, secret)
+        .valid,
+      true,
+    );
+    assert.equal(
+      verifySignature("generic", rawBody, { [signed.headerName]: "0000" }, secret).valid,
+      false,
+    );
+  });
+
+  it("supports dual-secret overlap verification via verifySignatureWithRotation", () => {
+    const oldSecret = "whsec_old_1111";
+    const newSecret = "whsec_new_2222";
+    const now = 1_750_000_000;
+    const rawBody = JSON.stringify(buildProviderPayload("stripe"));
+
+    const oldSigned = signPayload("stripe", rawBody, oldSecret, now);
+    const newSigned = signPayload("stripe", rawBody, newSecret, now);
+    const futureExpiry = new Date((now + 3600) * 1000).toISOString();
+    const pastExpiry = new Date((now - 10) * 1000).toISOString();
+
+    const newMatch = verifySignatureWithRotation(
+      "stripe",
+      rawBody,
+      { [newSigned.headerName]: newSigned.headerValue },
+      newSecret,
+      oldSecret,
+      futureExpiry,
+      { nowSeconds: now },
+    );
+    assert.deepEqual(newMatch, { valid: true, matchedSecret: "primary" });
+
+    const oldMatch = verifySignatureWithRotation(
+      "stripe",
+      rawBody,
+      { [oldSigned.headerName]: oldSigned.headerValue },
+      newSecret,
+      oldSecret,
+      futureExpiry,
+      { nowSeconds: now },
+    );
+    assert.deepEqual(oldMatch, { valid: true, matchedSecret: "secondary" });
+
+    const expiredMatch = verifySignatureWithRotation(
+      "stripe",
+      rawBody,
+      { [oldSigned.headerName]: oldSigned.headerValue },
+      newSecret,
+      oldSecret,
+      pastExpiry,
+      { nowSeconds: now },
+    );
+    assert.equal(expiredMatch.valid, false);
+    assert.equal(expiredMatch.matchedSecret, null);
   });
 });
 
@@ -123,6 +210,7 @@ describe("providers: billing payload normalization", () => {
     const paid = normalizeBillingEvent("stripe", {
       id: "evt_stripe_paid",
       type: "invoice.paid",
+      created: 1_750_000_000,
       data: {
         object: {
           customer: "cus_123",
@@ -137,6 +225,7 @@ describe("providers: billing payload normalization", () => {
     });
     assert.deepEqual(paid, {
       providerEventId: "evt_stripe_paid",
+      providerCreatedAt: "2025-06-15T15:06:40.000Z",
       eventType: "invoice.paid",
       customerEmail: "maya@northstarlabs.io",
       customerId: "cus_123",
@@ -163,12 +252,14 @@ describe("providers: billing payload normalization", () => {
     assert.equal(canceled.billingStatus, "canceled");
     assert.equal(canceled.subscriptionId, "sub_456");
     assert.equal(canceled.planId, "team_annual");
+    assert.equal(canceled.providerCreatedAt, null);
   });
 
-  it("normalizes Razorpay, LemonSqueezy, Paddle, and Generic payloads", () => {
+  it("normalizes Razorpay, LemonSqueezy, Paddle, and Generic payloads including providerCreatedAt", () => {
     const rzp = normalizeBillingEvent("razorpay", {
       id: "evt_rzp_1",
       event: "subscription.charged",
+      created_at: 1_750_000_123,
       payload: {
         subscription: {
           entity: {
@@ -190,6 +281,7 @@ describe("providers: billing payload normalization", () => {
       },
     });
     assert.equal(rzp.providerEventId, "evt_rzp_1");
+    assert.equal(rzp.providerCreatedAt, "2025-06-15T15:08:43.000Z");
     assert.equal(rzp.customerId, "cus_rzp_1");
     assert.equal(rzp.planId, "pro_inr");
     assert.equal(rzp.amountCents, 199900);
@@ -210,10 +302,12 @@ describe("providers: billing payload normalization", () => {
           status: "cancelled",
           total: 1900,
           currency: "usd",
+          updated_at: "2026-01-10T12:30:00.000Z",
         },
       },
     });
     assert.equal(ls.providerEventId, "wh_ls_1");
+    assert.equal(ls.providerCreatedAt, "2026-01-10T12:30:00.000Z");
     assert.equal(ls.customerId, "cus_ls_1");
     assert.equal(ls.customerEmail, "founder@indie.app");
     assert.equal(ls.billingStatus, "canceled");
@@ -230,6 +324,7 @@ describe("providers: billing payload normalization", () => {
       }),
     );
     assert.equal(paddle.providerEventId, "evt_pad_1");
+    assert.ok(paddle.providerCreatedAt);
     assert.equal(paddle.customerId, "cus_pad_1");
     assert.equal(paddle.planId, "scale_monthly");
     assert.equal(paddle.amountCents, 9900);
@@ -247,6 +342,7 @@ describe("providers: billing payload normalization", () => {
       }),
     );
     assert.equal(generic.providerEventId, "evt_gen_1");
+    assert.ok(generic.providerCreatedAt);
     assert.equal(generic.customerId, "cus_gen_1");
     assert.equal(generic.billingStatus, "past_due");
   });

@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { getEndpointById, getEventById, mapAttemptRow } from "./db.ts";
 import type { DeliveryAttemptSqlRow } from "./db.ts";
+import { safeOutboundFetch } from "./egress.ts";
+import type { DnsLookupFn, EgressMode } from "./egress.ts";
 import type { DeliveryAttemptRecord, WebhookEventRecord } from "../shared/types.ts";
 
 export interface ForwardEventOptions {
@@ -9,6 +11,8 @@ export interface ForwardEventOptions {
   triggerSource?: string;
   fetcher?: typeof fetch;
   timeoutMs?: number;
+  egressMode?: EgressMode;
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface ForwardEventResult {
@@ -83,12 +87,20 @@ export async function forwardEvent(
   let errorMessage: string | null = null;
 
   try {
-    const response = await fetcher(targetUrl, {
-      method: "POST",
-      headers,
-      body: event.rawBody,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const response = await safeOutboundFetch(
+      targetUrl,
+      {
+        method: "POST",
+        headers,
+        body: event.rawBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      {
+        fetcher,
+        egressMode: options?.egressMode,
+        dnsLookup: options?.dnsLookup,
+      },
+    );
 
     httpStatus = response.status;
     ok = response.ok;
@@ -128,6 +140,14 @@ export async function forwardEvent(
     nextStatus,
     event.id,
   );
+
+  if (ok && triggerSource !== "initial" && triggerSource !== "retry") {
+    db.prepare(
+      `UPDATE delivery_jobs
+       SET status = 'succeeded', locked_by = NULL, locked_at = NULL, last_error = NULL, updated_at = ?
+       WHERE event_id = ? AND status IN ('queued', 'failed_retrying')`,
+    ).run(createdAt, event.id);
+  }
 
   if (triggerSource === "heal" && ok) {
     db.prepare(

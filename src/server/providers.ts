@@ -16,6 +16,10 @@ export interface VerifySignatureResult {
   reason?: string;
 }
 
+export interface VerifySignatureWithRotationResult extends VerifySignatureResult {
+  matchedSecret: "primary" | "secondary" | null;
+}
+
 type JsonRecord = Record<string, unknown>;
 
 function asRecord(value: unknown): JsonRecord {
@@ -45,6 +49,32 @@ function asInteger(value: unknown): number | null {
     if (Number.isFinite(parsed)) {
       return Math.round(parsed);
     }
+  }
+  return null;
+}
+
+function toIsoTimestamp(value: unknown): string | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    const ms = value > 1e12 ? value : value * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      if (Number.isFinite(numeric) && numeric > 0) {
+        const ms = numeric > 1e12 ? numeric : numeric * 1000;
+        const d = new Date(ms);
+        return Number.isNaN(d.getTime()) ? null : d.toISOString();
+      }
+      return null;
+    }
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
   }
   return null;
 }
@@ -119,7 +149,14 @@ export function signPayload(
         headerName: "X-Signature",
         headerValue: hmacSha256Hex(rawBody, secret),
       };
-    case "paddle":
+    case "paddle": {
+      const ts = timestamp ?? Math.floor(Date.now() / 1000);
+      const digest = hmacSha256Hex(`${ts}:${rawBody}`, secret);
+      return {
+        headerName: "Paddle-Signature",
+        headerValue: `ts=${ts};h1=${digest}`,
+      };
+    }
     case "generic":
       return {
         headerName: "X-HookLedger-Signature",
@@ -128,14 +165,19 @@ export function signPayload(
   }
 }
 
-function parseStripeSignatureHeader(headerValue: string): {
+function parseKeyValueSignatureHeader(
+  headerValue: string,
+  delimiter: string,
+  tsKey: string,
+  sigKey: string,
+): {
   timestamp: number | null;
   signatures: string[];
 } {
   let timestamp: number | null = null;
   const signatures: string[] = [];
 
-  for (const part of headerValue.split(",")) {
+  for (const part of headerValue.split(delimiter)) {
     const trimmed = part.trim();
     const eqIdx = trimmed.indexOf("=");
     if (eqIdx <= 0) {
@@ -143,12 +185,12 @@ function parseStripeSignatureHeader(headerValue: string): {
     }
     const key = trimmed.slice(0, eqIdx).trim();
     const value = trimmed.slice(eqIdx + 1).trim();
-    if (key === "t" && /^\d+$/.test(value)) {
+    if (key === tsKey && /^\d+$/.test(value)) {
       const parsed = Number(value);
       if (Number.isSafeInteger(parsed)) {
         timestamp = parsed;
       }
-    } else if (key === "v1" && value.length > 0) {
+    } else if (key === sigKey && value.length > 0) {
       signatures.push(value);
     }
   }
@@ -173,7 +215,7 @@ export function verifySignature(
       return { valid: false, reason: "Missing Stripe-Signature header" };
     }
 
-    const { timestamp, signatures } = parseStripeSignatureHeader(header);
+    const { timestamp, signatures } = parseKeyValueSignatureHeader(header, ",", "t", "v1");
     if (timestamp === null || signatures.length === 0) {
       return { valid: false, reason: "Malformed Stripe-Signature header" };
     }
@@ -190,6 +232,31 @@ export function verifySignature(
     const expected = hmacSha256Hex(`${timestamp}.${rawBody}`, secret);
     const matched = signatures.some((sig) => safeHexEqual(expected, sig));
     return matched ? { valid: true } : { valid: false, reason: "Invalid Stripe signature" };
+  }
+
+  if (provider === "paddle") {
+    const header = getHeader(headers, "paddle-signature");
+    if (!header) {
+      return { valid: false, reason: "Missing Paddle-Signature header" };
+    }
+
+    const { timestamp, signatures } = parseKeyValueSignatureHeader(header, ";", "ts", "h1");
+    if (timestamp === null || signatures.length === 0) {
+      return { valid: false, reason: "Malformed Paddle-Signature header" };
+    }
+
+    const toleranceSeconds = options?.toleranceSeconds ?? 300;
+    const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+    if (nowSeconds - timestamp > toleranceSeconds) {
+      return { valid: false, reason: "Paddle signature timestamp expired" };
+    }
+    if (timestamp - nowSeconds > toleranceSeconds) {
+      return { valid: false, reason: "Paddle signature timestamp outside tolerance" };
+    }
+
+    const expected = hmacSha256Hex(`${timestamp}:${rawBody}`, secret);
+    const matched = signatures.some((sig) => safeHexEqual(expected, sig));
+    return matched ? { valid: true } : { valid: false, reason: "Invalid Paddle signature" };
   }
 
   if (provider === "razorpay") {
@@ -223,6 +290,52 @@ export function verifySignature(
   return safeHexEqual(expected, normalizedHeader)
     ? { valid: true }
     : { valid: false, reason: "Invalid X-HookLedger-Signature" };
+}
+
+export function verifySignatureWithRotation(
+  provider: Provider,
+  rawBody: string,
+  headers: Record<string, string | string[] | undefined>,
+  primarySecret: string,
+  secondarySecret?: string | null,
+  secondaryExpiresAt?: string | null,
+  options?: VerifySignatureOptions,
+): VerifySignatureWithRotationResult {
+  const primaryResult = verifySignature(provider, rawBody, headers, primarySecret, options);
+  if (primaryResult.valid) {
+    return { valid: true, matchedSecret: "primary" };
+  }
+
+  if (secondarySecret) {
+    const nowMs =
+      options?.nowSeconds !== undefined ? options.nowSeconds * 1000 : Date.now();
+    let isSecondaryActive = true;
+    if (secondaryExpiresAt) {
+      const expiresMs = Date.parse(secondaryExpiresAt);
+      if (Number.isNaN(expiresMs) || expiresMs <= nowMs) {
+        isSecondaryActive = false;
+      }
+    }
+
+    if (isSecondaryActive) {
+      const secondaryResult = verifySignature(
+        provider,
+        rawBody,
+        headers,
+        secondarySecret,
+        options,
+      );
+      if (secondaryResult.valid) {
+        return { valid: true, matchedSecret: "secondary" };
+      }
+    }
+  }
+
+  return {
+    valid: false,
+    matchedSecret: null,
+    reason: primaryResult.reason,
+  };
 }
 
 function normalizeBillingStatus(rawStatus: string | null, eventType: string): string | null {
@@ -348,9 +461,11 @@ function normalizeStripe(body: JsonRecord): NormalizedBillingEvent {
   );
 
   const billingStatus = normalizeBillingStatus(asString(obj.status), eventType);
+  const providerCreatedAt = toIsoTimestamp(body.created);
 
   return {
     providerEventId: asString(body.id),
+    providerCreatedAt,
     eventType,
     customerEmail,
     customerId,
@@ -402,9 +517,14 @@ function normalizeRazorpay(body: JsonRecord): NormalizedBillingEvent {
 
   const currency = normalizeCurrency(asString(pay.currency) ?? asString(inv.currency));
   const billingStatus = normalizeBillingStatus(asString(sub.status) ?? asString(pay.status), eventType);
+  const providerCreatedAt =
+    toIsoTimestamp(body.created_at) ??
+    toIsoTimestamp(pay.created_at) ??
+    toIsoTimestamp(sub.created_at);
 
   return {
     providerEventId: asString(body.id) ?? asString(body.event_id) ?? asString(pay.id),
+    providerCreatedAt,
     eventType,
     customerEmail,
     customerId,
@@ -445,9 +565,16 @@ function normalizeLemonSqueezy(body: JsonRecord): NormalizedBillingEvent {
 
   const currency = normalizeCurrency(asString(attrs.currency));
   const billingStatus = normalizeBillingStatus(asString(attrs.status), eventType);
+  const providerCreatedAt =
+    toIsoTimestamp(customData.created_at) ??
+    toIsoTimestamp(customData.timestamp) ??
+    toIsoTimestamp(attrs.updated_at) ??
+    toIsoTimestamp(attrs.created_at) ??
+    toIsoTimestamp(meta.created_at);
 
   return {
     providerEventId: asString(meta.webhook_id) ?? asString(body.id) ?? asString(data.id),
+    providerCreatedAt,
     eventType,
     customerEmail,
     customerId,
@@ -488,9 +615,14 @@ function normalizePaddle(body: JsonRecord): NormalizedBillingEvent {
     asString(data.currency_code) ?? asString(firstUnitPrice.currency_code),
   );
   const billingStatus = normalizeBillingStatus(asString(data.status), eventType);
+  const providerCreatedAt =
+    toIsoTimestamp(body.occurred_at) ??
+    toIsoTimestamp(data.occurred_at) ??
+    toIsoTimestamp(data.created_at);
 
   return {
     providerEventId: asString(body.event_id) ?? asString(body.id),
+    providerCreatedAt,
     eventType,
     customerEmail,
     customerId,
@@ -551,10 +683,17 @@ function normalizeGeneric(body: JsonRecord): NormalizedBillingEvent {
     asString(body.status) ??
     asString(data.status);
   const billingStatus = normalizeBillingStatus(rawStatus, eventType);
+  const providerCreatedAt =
+    toIsoTimestamp(body.created_at) ??
+    toIsoTimestamp(body.createdAt) ??
+    toIsoTimestamp(body.timestamp) ??
+    toIsoTimestamp(data.created_at) ??
+    toIsoTimestamp(data.timestamp);
 
   return {
     providerEventId:
       asString(body.id) ?? asString(body.event_id) ?? asString(body.eventId),
+    providerCreatedAt,
     eventType,
     customerEmail,
     customerId,
@@ -610,6 +749,8 @@ export function buildProviderPayload(
   const billingStatus = input?.billingStatus ?? "active";
   const amountCents = input?.amountCents ?? 4900;
   const currency = (input?.currency ?? "USD").toLowerCase();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nowIso = new Date(nowSec * 1000).toISOString();
 
   switch (provider) {
     case "stripe": {
@@ -619,6 +760,7 @@ export function buildProviderPayload(
       return {
         id: providerEventId,
         object: "event",
+        created: nowSec,
         type: eventType,
         data: {
           object: {
@@ -657,6 +799,7 @@ export function buildProviderPayload(
       return {
         id: providerEventId,
         event: eventType,
+        created_at: nowSec,
         payload: {
           subscription: {
             entity: {
@@ -705,6 +848,7 @@ export function buildProviderPayload(
             status: billingStatus === "canceled" ? "cancelled" : billingStatus,
             total: amountCents,
             currency: currency.toUpperCase(),
+            created_at: nowIso,
           },
         },
       };
@@ -716,6 +860,7 @@ export function buildProviderPayload(
       return {
         event_id: providerEventId,
         event_type: eventType,
+        occurred_at: nowIso,
         data: {
           id: subscriptionId,
           customer_id: customerId,
@@ -753,6 +898,7 @@ export function buildProviderPayload(
       return {
         id: providerEventId,
         event_type: eventType,
+        created_at: nowIso,
         customer_id: customerId,
         customer_email: customerEmail,
         subscription_id: subscriptionId,
