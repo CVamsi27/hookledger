@@ -1,0 +1,15 @@
+node_modules
+dist
+data
+.git
+.github
+.env
+.env.*
+coverage
+docs
+examples
+test
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

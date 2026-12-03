@@ -1,9 +1,29 @@
 {
   "name": "hookledger",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "description": "Billing webhook ledger, replay proxy, and entitlement drift auditor for SaaS teams",
   "license": "MIT",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CVamsi27/hookledger.git"
+  },
+  "homepage": "https://github.com/CVamsi27/hookledger#readme",
+  "bugs": {
+    "url": "https://github.com/CVamsi27/hookledger/issues"
+  },
+  "keywords": [
+    "webhooks",
+    "stripe",
+    "razorpay",
+    "lemonsqueezy",
+    "paddle",
+    "billing",
+    "reconciliation",
+    "saas",
+    "self-hosted",
+    "webhook-replay"
+  ],
   "engines": {
     "node": ">=24"
   },

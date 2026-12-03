@@ -1,0 +1,23 @@
+services:
+  hookledger:
+    build: .
+    ports:
+      - "4521:4521"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "4521"
+      HOOKLEDGER_DB_PATH: /app/data/hookledger.db
+      # Zero-login local quickstart (`ws_local_default` as owner).
+      # For public/shared deployments, switch to `required`, set `NODE_ENV=production`,
+      # generate `HOOKLEDGER_MASTER_KEY_V1`, and set `HOOKLEDGER_EGRESS_MODE=strict`.
+      HOOKLEDGER_AUTH_MODE: ${HOOKLEDGER_AUTH_MODE:-none}
+      HOOKLEDGER_EGRESS_MODE: ${HOOKLEDGER_EGRESS_MODE:-permissive}
+      # NODE_ENV: production
+      # HOOKLEDGER_MASTER_KEY_V1: ${HOOKLEDGER_MASTER_KEY_V1}
+      # HOOKLEDGER_SESSION_SECRET: ${HOOKLEDGER_SESSION_SECRET}
+    volumes:
+      - hookledger_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  hookledger_data:
