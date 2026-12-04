@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.5.x` (`main`) | Yes |
-| `< 0.5.0` | Upgrade to latest `0.5.x` |
+| `1.0.x` (`main`) | Yes |
+| `< 1.0.0` | Upgrade to latest `1.0.x` |
 
 ---
 
@@ -29,9 +29,9 @@ Before exposing HookLedger on a public URL or shared server:
    export HOOKLEDGER_MASTER_KEY_V1="$(openssl rand -hex 32)"
    ```
 3. Set an explicit cookie signing secret (`HOOKLEDGER_SESSION_SECRET`).
-4. Enforce workspace authentication: `HOOKLEDGER_AUTH_MODE=required`.
-5. Enable DNS-validated SSRF protection on all outbound webhook, replay, snapshot, and redirect requests:
+4. Enforce workspace authentication: `HOOKLEDGER_AUTH_MODE=required`, and configure `HOOKLEDGER_APP_URL`, `RESEND_API_KEY`, and `HOOKLEDGER_EMAIL_FROM` so magic sign-in emails link to your public HTTPS domain.
+5. Enable DNS-validated SSRF protection on all outbound webhook, replay, snapshot, and redirect requests (this also disables the loopback `/api/demo/seed` sandbox by design):
    ```bash
    export HOOKLEDGER_EGRESS_MODE=strict
    ```
-6. Terminate TLS (`HTTPS`) in front of HookLedger so session cookies and Bearer API keys are never sent in plaintext.
+6. Terminate TLS (`HTTPS`) in front of HookLedger so session cookies, WebSocket CLI tunnels (`wss://`), and Bearer API keys are never sent in plaintext.

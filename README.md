@@ -92,11 +92,11 @@ Drop one read-only `/api/entitlements-snapshot` handler into your backend so Hoo
 
 ## CLI Usage
 
-Create a workspace API key (`hl_key_...`) in the UI (**API Keys** modal) or via `POST /api/api-keys`, then pass `--api-key` or set `HOOKLEDGER_API_KEY`:
+Create a workspace API key (`hl_key_...`) in the UI (**API Keys** modal) or via `POST /api/api-keys`, then run via `npx hookledger` (registered in `package.json` `bin`) or `node src/cli.ts`:
 
 ```bash
 # 1. Open a localhost WebSocket tunnel for any endpoint behind NAT
-HOOKLEDGER_API_KEY=hl_key_... node src/cli.ts listen <endpointId> --to http://localhost:3000/webhooks/stripe --server http://127.0.0.1:4521
+HOOKLEDGER_API_KEY=hl_key_... npx hookledger listen <endpointId> --to http://localhost:3000/webhooks/stripe --server http://127.0.0.1:4521
 
 # 2. Replay a stored raw webhook directly to localhost or its configured target
 node src/cli.ts replay <eventId> --to http://localhost:3000/webhooks/stripe --api-key hl_key_...
@@ -104,6 +104,8 @@ node src/cli.ts replay <eventId> --to http://localhost:3000/webhooks/stripe --ap
 # 3. Run an entitlement drift audit in CI or ops
 HOOKLEDGER_API_KEY=hl_key_... node src/cli.ts drift <endpointId> --server http://127.0.0.1:4521 --json
 ```
+
+Health checks return JSON (`ok`, `service`, `version`, `timestamp`) on both `/api/health` and `/healthz`.
 
 ---
 

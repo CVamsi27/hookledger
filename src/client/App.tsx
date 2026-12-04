@@ -548,6 +548,7 @@ export function App() {
         ok: boolean;
         email: string;
         expiresAt: string;
+        emailDelivered?: boolean;
         devToken?: string;
       }>("/api/auth/request-link", {
         method: "POST",
@@ -566,7 +567,9 @@ export function App() {
         kind: "info",
         text: res.devToken
           ? `Local magic link generated for ${res.email}. Click Complete Local Sign-In below.`
-          : `Magic link issued for ${res.email}. Check your inbox and paste the verification token below.`,
+          : res.emailDelivered
+            ? `Sign-in link emailed to ${res.email}. Click the link in your inbox or paste the verification token below.`
+            : `Magic link issued for ${res.email}. Configure RESEND_API_KEY to email links automatically, or paste the verification token below.`,
       });
     } catch (err) {
       setAuthNotice({

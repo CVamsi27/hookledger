@@ -1,6 +1,6 @@
 {
   "name": "hookledger",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Billing webhook ledger, replay proxy, and entitlement drift auditor for SaaS teams",
   "license": "MIT",
   "type": "module",

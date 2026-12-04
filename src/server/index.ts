@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
 import { dispatchWorkspaceAlerts } from "./alerts.ts";
 import { createApp } from "./app.ts";
-import type { AuthMode } from "./auth.ts";
+import { resolveAuthMode, type AuthMode } from "./auth.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import {
   createDatabase,
@@ -42,6 +42,18 @@ export interface StartServerOptions {
 export async function startServer(options?: StartServerOptions) {
   const port = options?.port ?? (Number(process.env.PORT) || 4521);
   const hostname = options?.hostname ?? (process.env.HOST ?? "127.0.0.1");
+  if (process.env.NODE_ENV === "production") {
+    const effectiveAuthMode = resolveAuthMode(options?.authMode);
+    if (effectiveAuthMode === "none") {
+      console.warn(
+        "[hookledger] WARNING: HOOKLEDGER_AUTH_MODE=none in NODE_ENV=production exposes an unauthenticated owner workspace.",
+      );
+    } else if (!process.env.RESEND_API_KEY?.trim()) {
+      console.warn(
+        "[hookledger] WARNING: RESEND_API_KEY is unset in production; magic-link sign-in emails will not be delivered.",
+      );
+    }
+  }
   const db = createDatabase(options?.dbPath);
   markAllConnectedTunnelsDisconnected(db);
   const demoState = createDemoState();

@@ -18,7 +18,7 @@ const MIME_TYPES: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-const RESERVED_PREFIXES = ["/api", "/ingest", "/demo"];
+const RESERVED_PREFIXES = ["/api", "/ingest", "/demo", "/ws"];
 
 function isReservedPath(requestPath: string): boolean {
   return RESERVED_PREFIXES.some(

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -69,8 +71,11 @@ function insertSignedEvent(
   return { id };
 }
 
-describe("v1.0.1 Enhancements & Fixes Verification", () => {
-  it("serves JSON on both /api/health and /healthz and blocks /api/demo/seed in strict egress mode", async () => {
+describe("v1.0.2 Hardening, Enhancements & Fixes Verification", () => {
+  it("serves package.json version on /api/health & /healthz, returns 426 on non-WS /ws/*, and blocks /api/demo/seed in strict egress", async () => {
+    const pkg = JSON.parse(
+      readFileSync(path.resolve(import.meta.dirname, "../package.json"), "utf8"),
+    ) as { version: string };
     const db = createDatabase(":memory:");
     try {
       const app = createApp({
@@ -84,14 +89,20 @@ describe("v1.0.1 Enhancements & Fixes Verification", () => {
       const apiBody = (await apiHealth.json()) as { ok: boolean; service: string; version: string };
       assert.equal(apiBody.ok, true);
       assert.equal(apiBody.service, "hookledger");
-      assert.equal(apiBody.version, "1.0.1");
+      assert.equal(apiBody.version, pkg.version);
 
       const healthz = await app.request("http://localhost/healthz");
       assert.equal(healthz.status, 200);
       const hzBody = (await healthz.json()) as { ok: boolean; service: string; version: string };
       assert.equal(hzBody.ok, true);
       assert.equal(hzBody.service, "hookledger");
-      assert.equal(hzBody.version, "1.0.1");
+      assert.equal(hzBody.version, pkg.version);
+
+      const wsUpgradeReq = await app.request("http://localhost/ws/tunnel/ep_non_ws");
+      assert.equal(wsUpgradeReq.status, 426);
+      assert.match(wsUpgradeReq.headers.get("content-type") ?? "", /application\/json/);
+      const wsErr = (await wsUpgradeReq.json()) as { error: string };
+      assert.match(wsErr.error, /WebSocket upgrade required/i);
 
       const strictSeed = await app.request("http://localhost/api/demo/seed", {
         method: "POST",
@@ -476,6 +487,132 @@ describe("v1.0.1 Enhancements & Fixes Verification", () => {
       ws?.close();
       await srv.close();
       await new Promise<void>((resolve) => localServer.close(() => resolve()));
+    }
+  });
+
+  it("closes WebSocket tunnel with 1009 when fragmented frames exceed 2 MiB", async () => {
+    function buildMaskedWsFrame(fin: boolean, opcode: number, payload: Buffer): Buffer {
+      const len = payload.length;
+      let header: Buffer;
+      if (len < 126) {
+        header = Buffer.allocUnsafe(2);
+        header[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+        header[1] = 0x80 | len;
+      } else if (len < 65_536) {
+        header = Buffer.allocUnsafe(4);
+        header[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+        header[1] = 0x80 | 126;
+        header.writeUInt16BE(len, 2);
+      } else {
+        header = Buffer.allocUnsafe(10);
+        header[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+        header[1] = 0x80 | 127;
+        header.writeBigUInt64BE(BigInt(len), 2);
+      }
+      const mask = randomBytes(4);
+      const masked = Buffer.allocUnsafe(len);
+      for (let i = 0; i < len; i += 1) {
+        masked[i] = payload[i]! ^ mask[i % 4]!;
+      }
+      return Buffer.concat([header, mask, masked]);
+    }
+
+    const srv = await startServer({
+      port: 0,
+      hostname: "127.0.0.1",
+      dbPath: ":memory:",
+      authMode: "none",
+      egressMode: "permissive",
+    });
+
+    try {
+      const epRes = await fetch(`${srv.baseUrl}/api/endpoints`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Fragment Bound Endpoint",
+          provider: "stripe",
+          targetUrl: "http://127.0.0.1:3999/hooks",
+        }),
+      });
+      assert.equal(epRes.status, 201);
+      const { endpoint } = (await epRes.json()) as { endpoint: EndpointPublicView };
+
+      const closeResult = await new Promise<{ closeCode: number | null; closeReason: string }>(
+        (resolve, reject) => {
+          const sock = net.connect(srv.port, "127.0.0.1");
+          let handshakeDone = false;
+          let recvBuf: Buffer = Buffer.alloc(0);
+
+          const timer = setTimeout(() => {
+            sock.destroy();
+            reject(new Error("Timed out waiting for 1009 close frame"));
+          }, 5000);
+
+          sock.on("connect", () => {
+            const wsKey = randomBytes(16).toString("base64");
+            sock.write(
+              [
+                `GET /ws/tunnel/${endpoint.id} HTTP/1.1`,
+                `Host: 127.0.0.1:${srv.port}`,
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                `Sec-WebSocket-Key: ${wsKey}`,
+                "Sec-WebSocket-Version: 13",
+                "",
+                "",
+              ].join("\r\n"),
+            );
+          });
+
+          sock.on("data", (chunk) => {
+            recvBuf = Buffer.concat([recvBuf, chunk]);
+            if (!handshakeDone) {
+              const marker = recvBuf.indexOf("\r\n\r\n");
+              if (marker === -1) return;
+              const headers = recvBuf.subarray(0, marker).toString("utf8");
+              if (!headers.includes("101 Switching Protocols")) {
+                clearTimeout(timer);
+                reject(new Error(`Unexpected handshake response: ${headers}`));
+                return;
+              }
+              handshakeDone = true;
+              recvBuf = recvBuf.subarray(marker + 4);
+
+              // Send three 800 KiB fragmented frames (2.4 MiB > 2 MiB limit)
+              const fragPayload = Buffer.alloc(800 * 1024, 0x61);
+              sock.write(buildMaskedWsFrame(false, 0x1, fragPayload));
+              sock.write(buildMaskedWsFrame(false, 0x0, fragPayload));
+              sock.write(buildMaskedWsFrame(false, 0x0, fragPayload));
+            }
+
+            if (handshakeDone && recvBuf.length >= 2) {
+              const b0 = recvBuf[0]!;
+              const b1 = recvBuf[1]!;
+              const opcode = b0 & 0x0f;
+              const payloadLen = b1 & 0x7f;
+              if (opcode === 0x8 && recvBuf.length >= 2 + payloadLen && payloadLen >= 2) {
+                const payload = recvBuf.subarray(2, 2 + payloadLen);
+                const closeCode = payload.readUInt16BE(0);
+                const closeReason = payload.subarray(2).toString("utf8");
+                clearTimeout(timer);
+                sock.end();
+                resolve({ closeCode, closeReason });
+              }
+            }
+          });
+
+          sock.on("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        },
+      );
+
+      assert.equal(closeResult.closeCode, 1009);
+      assert.match(closeResult.closeReason, /Frame too large/i);
+    } finally {
+      await srv.close();
     }
   });
 });

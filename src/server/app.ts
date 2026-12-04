@@ -1,4 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { dispatchSingleAlertChannel, dispatchWorkspaceAlerts } from "./alerts.ts";
@@ -94,6 +96,20 @@ import {
 } from "../shared/types.ts";
 
 const MAX_INGEST_BODY_BYTES = 1_048_576;
+
+function readAppVersion(): string {
+  try {
+    const pkgPath = path.resolve(import.meta.dirname, "../../package.json");
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    return typeof parsed.version === "string" && parsed.version.trim().length > 0
+      ? parsed.version.trim()
+      : "1.0.2";
+  } catch {
+    return "1.0.2";
+  }
+}
+
+const APP_VERSION = readAppVersion();
 
 export interface CreateAppOptions {
   db: DatabaseSync;
@@ -567,7 +583,7 @@ export function createApp(options: CreateAppOptions): Hono {
   const healthPayload = () => ({
     ok: true,
     service: "hookledger",
-    version: "1.0.1",
+    version: APP_VERSION,
     timestamp: new Date().toISOString(),
   });
 
@@ -2232,6 +2248,9 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   mountDemoRoutes(app, demoState);
+
+  app.all("/ws", (c) => c.json({ error: "WebSocket upgrade required" }, 426));
+  app.all("/ws/*", (c) => c.json({ error: "WebSocket upgrade required" }, 426));
 
   app.use("*", createStaticMiddleware(options.staticDir));
 

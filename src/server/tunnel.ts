@@ -251,6 +251,7 @@ export function createTunnelGateway(options: TunnelGatewayOptions): TunnelGatewa
     let buffer: Buffer = Buffer.alloc(0);
     let fragmentedChunks: Buffer[] = [];
     let fragmentedOpcode: number | null = null;
+    let fragmentedBytes = 0;
     let activeTunnel: ActiveTunnel | null = null;
     let closed = false;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -471,6 +472,10 @@ export function createTunnelGateway(options: TunnelGatewayOptions): TunnelGatewa
         return;
       }
       buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+      if (buffer.length > MAX_WS_FRAME_BYTES + 14) {
+        closeSocket(1009, "Frame too large");
+        return;
+      }
 
       while (!closed && buffer.length >= 2) {
         const b0 = buffer[0]!;
@@ -540,23 +545,40 @@ export function createTunnelGateway(options: TunnelGatewayOptions): TunnelGatewa
 
         if (opcode === 0x1 || opcode === 0x2) {
           if (fin) {
+            fragmentedChunks = [];
+            fragmentedOpcode = null;
+            fragmentedBytes = 0;
             if (opcode === 0x1) {
               handleTextMessage(payload.toString("utf8"));
             }
           } else {
+            if (payload.length > MAX_WS_FRAME_BYTES) {
+              closeSocket(1009, "Frame too large");
+              return;
+            }
             fragmentedOpcode = opcode;
             fragmentedChunks = [payload];
+            fragmentedBytes = payload.length;
           }
           continue;
         }
 
         if (opcode === 0x0 && fragmentedOpcode !== null) {
+          fragmentedBytes += payload.length;
+          if (fragmentedBytes > MAX_WS_FRAME_BYTES) {
+            fragmentedChunks = [];
+            fragmentedOpcode = null;
+            fragmentedBytes = 0;
+            closeSocket(1009, "Frame too large");
+            return;
+          }
           fragmentedChunks.push(payload);
           if (fin) {
             const combined = Buffer.concat(fragmentedChunks);
             const resolvedOp = fragmentedOpcode;
             fragmentedChunks = [];
             fragmentedOpcode = null;
+            fragmentedBytes = 0;
             if (resolvedOp === 0x1) {
               handleTextMessage(combined.toString("utf8"));
             }
