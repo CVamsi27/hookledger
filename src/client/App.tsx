@@ -1,25 +1,35 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import {
+  ALERT_CHANNEL_KINDS,
+  DRIFT_SOURCE_MODES,
   PROVIDERS,
   WORKSPACE_ROLES,
+  type AlertChannelKind,
+  type AlertChannelPublicView,
+  type AlertDeliveryRecord,
   type ApiKeyPublicView,
   type AuthMeResponse,
+  type BulkReplayResult,
   type CircuitState,
   type DeliveryAttemptRecord,
+  type DeliveryChannel,
   type DeliveryJobRecord,
   type DeliveryJobStatus,
   type DeliveryStatus,
   type DriftAuditRecord,
   type DriftKind,
+  type DriftScheduleRecord,
   type DriftSourceMode,
   type EndpointPublicView,
   type Provider,
+  type RetentionPurgeResult,
+  type TunnelSessionRecord,
   type WebhookEventRecord,
   type WorkspaceRole,
 } from "../shared/types.ts";
 
-type ActiveTab = "inbox" | "drift" | "endpoints";
+type ActiveTab = "inbox" | "drift" | "endpoints" | "ops";
 
 interface OneTimeSecretBanner {
   endpointId: string;
@@ -213,6 +223,23 @@ export function App() {
   const [editDraft, setEditDraft] = useState<EditEndpointDraft | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const [tunnels, setTunnels] = useState<TunnelSessionRecord[]>([]);
+  const [alertChannels, setAlertChannels] = useState<AlertChannelPublicView[]>([]);
+  const [alertDeliveries, setAlertDeliveries] = useState<AlertDeliveryRecord[]>([]);
+  const [driftSchedules, setDriftSchedules] = useState<DriftScheduleRecord[]>([]);
+
+  const [alertKind, setAlertKind] = useState<AlertChannelKind>("slack");
+  const [alertLabel, setAlertLabel] = useState("");
+  const [alertTarget, setAlertTarget] = useState("");
+  const [alertSecret, setAlertSecret] = useState("");
+  const [alertNotifyDrift, setAlertNotifyDrift] = useState(true);
+  const [alertNotifyDlq, setAlertNotifyDlq] = useState(true);
+
+  const [schedEndpointId, setSchedEndpointId] = useState("");
+  const [schedInterval, setSchedInterval] = useState("1440");
+  const [schedSourceMode, setSchedSourceMode] = useState<DriftSourceMode>("webhook_ledger");
+  const [retentionDaysInput, setRetentionDaysInput] = useState("30");
+
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [bannerNotice, setBannerNotice] = useState<{
     kind: "info" | "error";
@@ -273,8 +300,45 @@ export function App() {
       }
       return data.endpoints[0]?.id ?? "";
     });
+    setSchedEndpointId((prev) => {
+      if (prev && data.endpoints.some((ep) => ep.id === prev)) {
+        return prev;
+      }
+      return data.endpoints[0]?.id ?? "";
+    });
     return data.endpoints;
   }, []);
+
+  const loadTunnels = useCallback(async () => {
+    try {
+      const data = await apiJson<{ tunnels: TunnelSessionRecord[] }>("/api/tunnels");
+      setTunnels(data.tunnels);
+    } catch {
+      setTunnels([]);
+    }
+  }, []);
+
+  const loadOpsData = useCallback(async () => {
+    try {
+      const [channelsRes, deliveriesRes, schedulesRes, tunnelsRes] = await Promise.all([
+        apiJson<{ channels: AlertChannelPublicView[] }>("/api/alert-channels"),
+        apiJson<{ deliveries: AlertDeliveryRecord[] }>("/api/alert-deliveries?limit=30"),
+        apiJson<{ schedules: DriftScheduleRecord[] }>("/api/drift-schedules"),
+        apiJson<{ tunnels: TunnelSessionRecord[] }>("/api/tunnels"),
+      ]);
+      setAlertChannels(channelsRes.channels);
+      setAlertDeliveries(deliveriesRes.deliveries);
+      setDriftSchedules(schedulesRes.schedules);
+      setTunnels(tunnelsRes.tunnels);
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }, [handleAuthError]);
 
   const loadEvents = useCallback(async () => {
     const params = new URLSearchParams();
@@ -356,7 +420,14 @@ export function App() {
         setBannerNotice({ kind: "error", text: err.message });
       }
     });
-  }, [handleAuthError, isAuthenticated, loadEndpoints]);
+    void loadOpsData();
+  }, [handleAuthError, isAuthenticated, loadEndpoints, loadOpsData]);
+
+  useEffect(() => {
+    if (isAuthenticated && activeTab === "ops") {
+      void loadOpsData();
+    }
+  }, [activeTab, isAuthenticated, loadOpsData]);
 
   useEffect(() => {
     if (!isAuthenticated) {
@@ -620,7 +691,7 @@ export function App() {
 
   const handleReplay = async (
     eventId: string,
-    opts: { targetUrl?: string; triggerSource: string },
+    opts: { targetUrl?: string; triggerSource: string; channel?: DeliveryChannel },
   ) => {
     setBusyKey(`replay:${eventId}`);
     setBannerNotice(null);
@@ -635,12 +706,268 @@ export function App() {
         body: JSON.stringify(opts),
       });
 
-      await Promise.all([loadEvents(), loadEndpoints(), loadEventDetail(eventId)]);
+      await Promise.all([
+        loadEvents(),
+        loadEndpoints(),
+        loadTunnels(),
+        loadEventDetail(eventId),
+      ]);
       setBannerNotice({
         kind: res.ok ? "info" : "error",
         text: res.ok
-          ? `Replayed ${eventId} to ${res.attempt.targetUrl} (HTTP ${res.attempt.httpStatus}, ${res.attempt.latencyMs}ms).`
+          ? `Replayed ${eventId} via ${res.attempt.deliveryChannel} to ${res.attempt.targetUrl} (HTTP ${res.attempt.httpStatus}, ${res.attempt.latencyMs}ms).`
           : `Replay to ${res.attempt.targetUrl} failed (${res.attempt.errorMessage ?? `HTTP ${res.attempt.httpStatus}`}).`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleBulkReplayFailed = async () => {
+    setBusyKey("bulk-replay");
+    setBannerNotice(null);
+    try {
+      const res = await apiJson<BulkReplayResult>("/api/events/bulk-replay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(endpointFilter !== "all" ? { endpointId: endpointFilter } : {}),
+          statuses: ["failed", "dead_letter"],
+          limit: 100,
+          staggerMs: 250,
+        }),
+      });
+      await Promise.all([loadEvents(), loadEndpoints()]);
+      setBannerNotice({
+        kind: "info",
+        text: `Bulk replay matched ${res.matchedCount} events: queued ${res.enqueuedCount}, skipped ${res.skippedCount} already active.`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCreateAlertChannel = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyKey("alert-create");
+    setBannerNotice(null);
+    try {
+      const res = await apiJson<{ channel: AlertChannelPublicView }>("/api/alert-channels", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: alertKind,
+          label: alertLabel,
+          target: alertTarget,
+          signingSecret: alertSecret.trim() || undefined,
+          notifyOnDrift: alertNotifyDrift,
+          notifyOnDlq: alertNotifyDlq,
+        }),
+      });
+      setAlertLabel("");
+      setAlertTarget("");
+      setAlertSecret("");
+      await loadOpsData();
+      setBannerNotice({
+        kind: "info",
+        text: `Created ${res.channel.kind} alert channel "${res.channel.label}".`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleToggleAlertChannel = async (channel: AlertChannelPublicView) => {
+    setBusyKey(`alert-toggle:${channel.id}`);
+    setBannerNotice(null);
+    try {
+      await apiJson(`/api/alert-channels/${encodeURIComponent(channel.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !channel.enabled }),
+      });
+      await loadOpsData();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleTestAlertChannel = async (channel: AlertChannelPublicView) => {
+    setBusyKey(`alert-test:${channel.id}`);
+    setBannerNotice(null);
+    try {
+      const res = await apiJson<{ delivery: AlertDeliveryRecord }>(
+        `/api/alert-channels/${encodeURIComponent(channel.id)}/test`,
+        { method: "POST" },
+      );
+      await loadOpsData();
+      setBannerNotice({
+        kind: res.delivery.status === "sent" ? "info" : "error",
+        text:
+          res.delivery.status === "sent"
+            ? `Test alert sent to "${channel.label}".`
+            : `Test alert failed: ${res.delivery.errorMessage ?? "unknown error"}`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteAlertChannel = async (channel: AlertChannelPublicView) => {
+    setBusyKey(`alert-del:${channel.id}`);
+    setBannerNotice(null);
+    try {
+      await apiJson(`/api/alert-channels/${encodeURIComponent(channel.id)}`, {
+        method: "DELETE",
+      });
+      await loadOpsData();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleSaveDriftSchedule = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!schedEndpointId) return;
+    setBusyKey("sched-save");
+    setBannerNotice(null);
+    try {
+      const intervalMinutes = Number.parseInt(schedInterval, 10);
+      await apiJson(
+        `/api/endpoints/${encodeURIComponent(schedEndpointId)}/drift-schedule`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled: true,
+            intervalMinutes,
+            sourceMode: schedSourceMode,
+          }),
+        },
+      );
+      await loadOpsData();
+      setBannerNotice({
+        kind: "info",
+        text: `Saved drift audit schedule (${intervalMinutes}m · ${schedSourceMode}).`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRunDriftSchedule = async (endpointId: string) => {
+    setBusyKey(`sched-run:${endpointId}`);
+    setBannerNotice(null);
+    try {
+      const res = await apiJson<{
+        result: { audit: DriftAuditRecord | null; alertsSent: number; error: string | null } | null;
+      }>(`/api/endpoints/${encodeURIComponent(endpointId)}/drift-schedule/run`, {
+        method: "POST",
+      });
+      await Promise.all([loadOpsData(), loadDriftAudits(endpointId)]);
+      const errMsg = res.result?.error;
+      setBannerNotice({
+        kind: errMsg ? "error" : "info",
+        text: errMsg
+          ? `Scheduled audit error: ${errMsg}`
+          : `Scheduled audit finished (${res.result?.audit?.totalChecked ?? 0} checked, ${res.result?.alertsSent ?? 0} alert(s) dispatched).`,
+      });
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeleteDriftSchedule = async (endpointId: string) => {
+    setBusyKey(`sched-del:${endpointId}`);
+    setBannerNotice(null);
+    try {
+      await apiJson(`/api/endpoints/${encodeURIComponent(endpointId)}/drift-schedule`, {
+        method: "DELETE",
+      });
+      await loadOpsData();
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        setBannerNotice({
+          kind: "error",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handlePurgeRetention = async (e: FormEvent) => {
+    e.preventDefault();
+    setBusyKey("purge-retention");
+    setBannerNotice(null);
+    try {
+      const retentionDays = Number.parseInt(retentionDaysInput, 10);
+      const res = await apiJson<{ result: RetentionPurgeResult }>("/api/maintenance/purge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ retentionDays }),
+      });
+      await Promise.all([loadEvents(), loadOpsData()]);
+      setBannerNotice({
+        kind: "info",
+        text: `Purged ${res.result.deletedEvents} events, ${res.result.deletedAlertDeliveries} alert deliveries, and ${res.result.deletedTunnelSessions} closed tunnels older than ${res.result.retentionDays}d.`,
       });
     } catch (err) {
       if (!handleAuthError(err)) {
@@ -1415,6 +1742,14 @@ export function App() {
           Endpoints
           <span className="tab-count">{endpoints.length}</span>
         </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === "ops" ? "active" : ""}`}
+          onClick={() => setActiveTab("ops")}
+        >
+          Alerts &amp; Ops
+          <span className="tab-count">{alertChannels.length + tunnels.length}</span>
+        </button>
       </nav>
 
       {activeTab === "inbox" && (
@@ -1464,7 +1799,17 @@ export function App() {
             <div className="panel">
               <div className="panel-header">
                 <h2 className="panel-title">Ingested Webhook Events</h2>
-                <span className="cell-sub mono">{events.length} shown</span>
+                <div className="ops-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busyKey === "bulk-replay"}
+                    onClick={handleBulkReplayFailed}
+                  >
+                    {busyKey === "bulk-replay" ? "Queueing…" : "Bulk Replay Failed"}
+                  </button>
+                  <span className="cell-sub mono">{events.length} shown</span>
+                </div>
               </div>
 
               {events.length === 0 ? (
@@ -1665,6 +2010,23 @@ export function App() {
                           ? "Replaying…"
                           : "Replay to Target"}
                       </button>
+                      {tunnels.some(
+                        (tun) => tun.endpointId === selectedEventDetail.event.endpointId,
+                      ) && (
+                        <button
+                          type="button"
+                          className="btn btn-success"
+                          disabled={busyKey === `replay:${selectedEventDetail.event.id}`}
+                          onClick={() =>
+                            handleReplay(selectedEventDetail.event.id, {
+                              channel: "ws_tunnel",
+                              triggerSource: "tunnel_replay",
+                            })
+                          }
+                        >
+                          Replay via Tunnel
+                        </button>
+                      )}
                     </div>
                     <div className="replay-row">
                       <input
@@ -1709,7 +2071,13 @@ export function App() {
                           <div key={attempt.id} className="attempt-card">
                             <div className="attempt-top">
                               <span className="mono">
-                                <strong>#{idx + 1}</strong> · {attempt.triggerSource} ·{" "}
+                                <strong>#{idx + 1}</strong> ·{" "}
+                                <span
+                                  className={`pill pill-channel-${attempt.deliveryChannel}`}
+                                >
+                                  {attempt.deliveryChannel}
+                                </span>{" "}
+                                · {attempt.triggerSource} ·{" "}
                                 {attempt.httpStatus !== null
                                   ? `HTTP ${attempt.httpStatus}`
                                   : "Network Error"}{" "}
@@ -2223,6 +2591,26 @@ export function App() {
                           </div>
                         </div>
 
+                        <div className="endpoint-detail-row">
+                          <span className="endpoint-detail-key">CLI Tunnel</span>
+                          <span className="endpoint-detail-val mono">
+                            node src/cli.ts listen {ep.id} --to http://localhost:3000/webhooks/
+                            {ep.provider}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() =>
+                              handleCopy(
+                                `listen:${ep.id}`,
+                                `node src/cli.ts listen ${ep.id} --to http://localhost:3000/webhooks/${ep.provider}`,
+                              )
+                            }
+                          >
+                            {copiedId === `listen:${ep.id}` ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+
                         {ep.hasSecondarySecret && ep.secretRotationExpiresAt && (
                           <div className="endpoint-detail-row">
                             <span className="endpoint-detail-key">Overlap Window</span>
@@ -2380,6 +2768,352 @@ export function App() {
                 })
               )}
             </div>
+          </div>
+        </section>
+      )}
+
+      {activeTab === "ops" && (
+        <section className="ops-stack">
+          <div className="ops-grid">
+            <div className="panel">
+              <div className="panel-header">
+                <h2 className="panel-title">Alert Channels (Drift &amp; DLQ)</h2>
+                <span className="cell-sub mono">{alertChannels.length} configured</span>
+              </div>
+
+              <div className="inspector-body">
+                <form className="ops-stack" onSubmit={handleCreateAlertChannel}>
+                  <div className="edit-endpoint-grid">
+                    <div className="field">
+                      <label htmlFor="alert-kind">Channel Kind</label>
+                      <select
+                        id="alert-kind"
+                        className="select"
+                        value={alertKind}
+                        onChange={(e) => setAlertKind(e.target.value as AlertChannelKind)}
+                      >
+                        {ALERT_CHANNEL_KINDS.map((kind) => (
+                          <option key={kind} value={kind}>
+                            {kind}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="alert-label">Label</label>
+                      <input
+                        id="alert-label"
+                        className="input"
+                        required
+                        placeholder="#billing-alerts"
+                        value={alertLabel}
+                        onChange={(e) => setAlertLabel(e.target.value)}
+                      />
+                    </div>
+                    <div className="field" style={{ gridColumn: "1 / -1" }}>
+                      <label htmlFor="alert-target">
+                        {alertKind === "email" ? "Recipient Email" : "Webhook URL"}
+                      </label>
+                      <input
+                        id="alert-target"
+                        type={alertKind === "email" ? "email" : "url"}
+                        className="input mono"
+                        required
+                        placeholder={
+                          alertKind === "email"
+                            ? "oncall@acme.dev"
+                            : "https://hooks.slack.com/services/..."
+                        }
+                        value={alertTarget}
+                        onChange={(e) => setAlertTarget(e.target.value)}
+                      />
+                    </div>
+                    {alertKind === "webhook" && (
+                      <div className="field" style={{ gridColumn: "1 / -1" }}>
+                        <label htmlFor="alert-secret">HMAC Signing Secret (optional)</label>
+                        <input
+                          id="alert-secret"
+                          className="input mono"
+                          placeholder="whsec_alert_..."
+                          value={alertSecret}
+                          onChange={(e) => setAlertSecret(e.target.value)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <div className="ops-actions">
+                    <label className="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={alertNotifyDrift}
+                        onChange={(e) => setAlertNotifyDrift(e.target.checked)}
+                      />
+                      Alert on Drift
+                    </label>
+                    <label className="checkbox-inline">
+                      <input
+                        type="checkbox"
+                        checked={alertNotifyDlq}
+                        onChange={(e) => setAlertNotifyDlq(e.target.checked)}
+                      />
+                      Alert on Dead Letter
+                    </label>
+                    <button
+                      type="submit"
+                      className="btn btn-primary btn-sm"
+                      disabled={busyKey === "alert-create"}
+                    >
+                      {busyKey === "alert-create" ? "Adding…" : "Add Alert Channel"}
+                    </button>
+                  </div>
+                </form>
+
+                {alertChannels.length === 0 ? (
+                  <div className="empty-state">
+                    <strong>No alert channels configured</strong>
+                    Add a Slack, Discord, Webhook, or Email channel above to receive automated
+                    drift and DLQ notifications.
+                  </div>
+                ) : (
+                  <div className="ops-stack">
+                    {alertChannels.map((ch) => (
+                      <div key={ch.id} className="ops-item-card">
+                        <div className="ops-item-top">
+                          <span className="mono">
+                            <span className="pill pill-provider">{ch.kind}</span>{" "}
+                            <strong>{ch.label}</strong>
+                          </span>
+                          <span
+                            className={`pill ${ch.enabled ? "pill-delivered" : "pill-failed"}`}
+                          >
+                            {ch.enabled ? "Enabled" : "Paused"}
+                          </span>
+                        </div>
+                        <div className="cell-sub mono">{ch.targetMasked}</div>
+                        <div className="ops-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={busyKey === `alert-test:${ch.id}`}
+                            onClick={() => handleTestAlertChannel(ch)}
+                          >
+                            {busyKey === `alert-test:${ch.id}` ? "Sending…" : "Send Test"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => handleToggleAlertChannel(ch)}
+                          >
+                            {ch.enabled ? "Pause" : "Enable"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            onClick={() => handleDeleteAlertChannel(ch)}
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="panel">
+              <div className="panel-header">
+                <h2 className="panel-title">Scheduled Drift Audits &amp; CLI Tunnels</h2>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void loadOpsData()}
+                >
+                  Refresh
+                </button>
+              </div>
+
+              <div className="inspector-body">
+                <form className="ops-stack" onSubmit={handleSaveDriftSchedule}>
+                  <div className="edit-endpoint-grid">
+                    <div className="field">
+                      <label htmlFor="sched-endpoint">Endpoint</label>
+                      <select
+                        id="sched-endpoint"
+                        className="select"
+                        value={schedEndpointId}
+                        onChange={(e) => setSchedEndpointId(e.target.value)}
+                      >
+                        {endpoints.length === 0 && <option value="">No endpoints</option>}
+                        {endpoints.map((ep) => (
+                          <option key={ep.id} value={ep.id}>
+                            {ep.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="sched-interval">Interval (minutes)</label>
+                      <input
+                        id="sched-interval"
+                        type="number"
+                        min={5}
+                        max={43200}
+                        className="input mono"
+                        value={schedInterval}
+                        onChange={(e) => setSchedInterval(e.target.value)}
+                      />
+                    </div>
+                    <div className="field" style={{ gridColumn: "1 / -1" }}>
+                      <label htmlFor="sched-mode">Reconciliation Mode</label>
+                      <select
+                        id="sched-mode"
+                        className="select"
+                        value={schedSourceMode}
+                        onChange={(e) => setSchedSourceMode(e.target.value as DriftSourceMode)}
+                      >
+                        {DRIFT_SOURCE_MODES.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="btn btn-primary btn-sm"
+                    disabled={!schedEndpointId || busyKey === "sched-save"}
+                  >
+                    Save Drift Schedule
+                  </button>
+                </form>
+
+                {driftSchedules.map((sch) => (
+                  <div key={sch.id} className="ops-item-card">
+                    <div className="ops-item-top">
+                      <span className="mono">
+                        <strong>{sch.endpointId}</strong> · {sch.intervalMinutes}m
+                      </span>
+                      <span className={`pill pill-source-${sch.sourceMode} mono`}>
+                        {sch.sourceMode}
+                      </span>
+                    </div>
+                    <div className="cell-sub mono">
+                      Next Run: {formatDateTime(sch.nextRunAt)}
+                      {sch.lastRunAt ? ` · Last: ${formatDateTime(sch.lastRunAt)}` : ""}
+                    </div>
+                    {sch.lastError && <div className="attempt-error">{sch.lastError}</div>}
+                    <div className="ops-actions">
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busyKey === `sched-run:${sch.endpointId}`}
+                        onClick={() => handleRunDriftSchedule(sch.endpointId)}
+                      >
+                        {busyKey === `sched-run:${sch.endpointId}` ? "Running…" : "Run Now"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => handleDeleteDriftSchedule(sch.endpointId)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                ))}
+
+                <div className="ops-item-card">
+                  <div className="ops-item-top">
+                    <strong>Active WebSocket CLI Tunnels ({tunnels.length})</strong>
+                  </div>
+                  {tunnels.length === 0 ? (
+                    <div className="cell-sub">
+                      No active tunnels. Run{" "}
+                      <span className="mono">
+                        node src/cli.ts listen &lt;endpointId&gt; --to http://localhost:3000/webhooks
+                      </span>
+                    </div>
+                  ) : (
+                    tunnels.map((tun) => (
+                      <div key={tun.id} className="cell-sub mono">
+                        <span className="pill pill-channel-ws_tunnel">connected</span>{" "}
+                        {tun.endpointId} → {tun.localTargetUrl} (hb{" "}
+                        {formatTime(tun.lastHeartbeatAt)})
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <form className="ops-item-card" onSubmit={handlePurgeRetention}>
+                  <div className="ops-item-top">
+                    <strong>Retention Purge (Owner Only)</strong>
+                  </div>
+                  <div className="ops-actions">
+                    <input
+                      type="number"
+                      min={1}
+                      max={3650}
+                      className="input mono"
+                      aria-label="Retention days"
+                      style={{ maxWidth: "110px" }}
+                      value={retentionDaysInput}
+                      onChange={(e) => setRetentionDaysInput(e.target.value)}
+                    />
+                    <span className="cell-sub">days</span>
+                    <button
+                      type="submit"
+                      className="btn btn-sm btn-danger"
+                      disabled={busyKey === "purge-retention"}
+                    >
+                      {busyKey === "purge-retention" ? "Purging…" : "Purge Expired Events"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div className="panel">
+            <div className="panel-header">
+              <h2 className="panel-title">Recent Alert Deliveries</h2>
+              <span className="cell-sub mono">{alertDeliveries.length} logged</span>
+            </div>
+            {alertDeliveries.length === 0 ? (
+              <div className="empty-state">No alert deliveries recorded yet.</div>
+            ) : (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Event Kind</th>
+                      <th>Channel</th>
+                      <th>Status</th>
+                      <th>HTTP</th>
+                      <th>Time</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {alertDeliveries.map((d) => (
+                      <tr key={d.id}>
+                        <td className="mono">{d.eventKind}</td>
+                        <td className="mono">{d.channelId}</td>
+                        <td>
+                          <span
+                            className={`pill ${d.status === "sent" ? "pill-delivered" : "pill-failed"}`}
+                          >
+                            {d.status}
+                          </span>
+                        </td>
+                        <td className="mono">{d.httpStatus ?? (d.errorMessage || "ok")}</td>
+                        <td className="mono">{formatTime(d.createdAt)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </section>
       )}

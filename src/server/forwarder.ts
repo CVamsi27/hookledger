@@ -32,7 +32,7 @@ const STRIPPED_HEADERS = new Set([
   "upgrade",
 ]);
 
-function buildOutboundHeaders(
+export function buildOutboundHeaders(
   storedHeaders: Record<string, string>,
   eventId: string,
   attemptNumber: number,
@@ -121,8 +121,8 @@ export async function forwardEvent(
 
   db.prepare(
     `INSERT INTO delivery_attempts (
-      id, event_id, target_url, trigger_source, http_status, ok, latency_ms, response_body, error_message, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, event_id, delivery_channel, target_url, trigger_source, http_status, ok, latency_ms, response_body, error_message, created_at
+    ) VALUES (?, ?, 'http', ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     attemptId,
     event.id,

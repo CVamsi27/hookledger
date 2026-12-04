@@ -44,6 +44,16 @@ export const WORKSPACE_ROLES = ["readonly", "member", "owner"] as const;
 
 export type WorkspaceRole = (typeof WORKSPACE_ROLES)[number];
 
+export const DELIVERY_CHANNELS = ["http", "ws_tunnel"] as const;
+
+export type DeliveryChannel = (typeof DELIVERY_CHANNELS)[number];
+
+export const ALERT_CHANNEL_KINDS = ["slack", "discord", "webhook", "email"] as const;
+
+export type AlertChannelKind = (typeof ALERT_CHANNEL_KINDS)[number];
+
+export type AlertEventKind = "drift_detected" | "dead_letter" | "test";
+
 export const DRIFT_SOURCE_MODES = [
   "webhook_ledger",
   "provider_api",
@@ -179,6 +189,7 @@ export interface DeliveryJobRecord {
 export interface DeliveryAttemptRecord {
   id: string;
   eventId: string;
+  deliveryChannel: DeliveryChannel;
   targetUrl: string;
   triggerSource: string;
   httpStatus: number | null;
@@ -187,6 +198,72 @@ export interface DeliveryAttemptRecord {
   responseBody: string | null;
   errorMessage: string | null;
   createdAt: string;
+}
+
+export interface AlertChannelPublicView {
+  id: string;
+  workspaceId: string;
+  kind: AlertChannelKind;
+  label: string;
+  targetMasked: string;
+  hasSigningSecret: boolean;
+  enabled: boolean;
+  notifyOnDrift: boolean;
+  notifyOnDlq: boolean;
+  createdAt: string;
+}
+
+export interface AlertDeliveryRecord {
+  id: string;
+  workspaceId: string;
+  channelId: string;
+  endpointId: string | null;
+  eventKind: AlertEventKind;
+  status: "sent" | "failed";
+  httpStatus: number | null;
+  errorMessage: string | null;
+  createdAt: string;
+}
+
+export interface TunnelSessionRecord {
+  id: string;
+  workspaceId: string;
+  endpointId: string;
+  localTargetUrl: string;
+  status: "connected" | "disconnected";
+  connectedAt: string;
+  lastHeartbeatAt: string;
+  disconnectedAt: string | null;
+}
+
+export interface DriftScheduleRecord {
+  id: string;
+  workspaceId: string;
+  endpointId: string;
+  enabled: boolean;
+  intervalMinutes: number;
+  sourceMode: DriftSourceMode;
+  lastRunAt: string | null;
+  nextRunAt: string;
+  lastAuditId: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BulkReplayResult {
+  matchedCount: number;
+  enqueuedCount: number;
+  skippedCount: number;
+  eventIds: string[];
+}
+
+export interface RetentionPurgeResult {
+  retentionDays: number;
+  cutoffIso: string;
+  deletedEvents: number;
+  deletedAlertDeliveries: number;
+  deletedTunnelSessions: number;
 }
 
 export interface DriftItemRecord {

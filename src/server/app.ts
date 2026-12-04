@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
+import { dispatchSingleAlertChannel, dispatchWorkspaceAlerts } from "./alerts.ts";
 import {
   createApiKeyRecord,
   createAuthService,
@@ -12,8 +13,15 @@ import {
 import { encryptSecret, getSecretLast4 } from "./crypto.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import {
+  createAlertChannelRecord,
+  deleteAlertChannelRecord,
+  deleteDriftScheduleForWorkspace,
   enqueueDeliveryJob,
+  getAlertChannelByIdForWorkspace,
+  getAlertChannelRowByIdForWorkspace,
   getDeliveryJobById,
+  getDriftScheduleByEndpointForWorkspace,
+  getEndpointById,
   getEndpointByIdForWorkspace,
   getEndpointByIngestKey,
   getEndpointProviderApiKey,
@@ -24,12 +32,18 @@ import {
   getEventById,
   getEventByIdForWorkspace,
   getLatestDeliveryJobForEvent,
+  listActiveTunnelSessionsForWorkspace,
+  listAlertChannelsForWorkspace,
+  listAlertDeliveriesForWorkspace,
   listApiKeysForWorkspace,
   listAuditLogsForWorkspace,
   listDriftAudits,
+  listDriftSchedulesForWorkspace,
   listEndpointsForWorkspace,
   mapEventRow,
   toEndpointPublicView,
+  updateAlertChannelRecord,
+  upsertDriftSchedule,
   writeAuditLog,
 } from "./db.ts";
 import type { WebhookEventSqlRow } from "./db.ts";
@@ -50,18 +64,28 @@ import {
   verifySignatureWithRotation,
 } from "./providers.ts";
 import { runDriftAudit } from "./reconciler.ts";
+import { runRetentionPurge } from "./retention.ts";
+import { createDriftScheduler, type DriftScheduler } from "./scheduler.ts";
 import { createStaticMiddleware } from "./static.ts";
 import {
   fetchProviderSubscriptions,
   ProviderApiError,
   UnsupportedProviderSyncError,
 } from "./sync/index.ts";
+import { TunnelUnavailableError, type TunnelGateway } from "./tunnel.ts";
 import { createDeliveryWorker } from "./worker.ts";
 import type { DeliveryWorker } from "./worker.ts";
 import {
+  ALERT_CHANNEL_KINDS,
+  DELIVERY_CHANNELS,
+  DRIFT_SOURCE_MODES,
   PROVIDERS,
+  type AlertChannelKind,
   type AppEntitlementRecord,
+  type BulkReplayResult,
+  type DeliveryChannel,
   type DeliveryJobRecord,
+  type DeliveryStatus,
   type DriftSourceMode,
   type EndpointRecord,
   type NormalizedBillingEvent,
@@ -81,9 +105,47 @@ export interface CreateAppOptions {
   dnsLookup?: DnsLookupFn;
   masterKey?: MasterKeyInput;
   worker?: DeliveryWorker;
+  tunnelGateway?: TunnelGateway;
+  scheduler?: DriftScheduler;
+  alertRetryBackoffMs?: number[];
   syncIngest?: boolean;
   authMode?: AuthMode;
   sessionSecret?: string;
+}
+
+const BULK_REPLAY_ALLOWED_STATUSES = new Set<DeliveryStatus>([
+  "failed",
+  "dead_letter",
+  "pending",
+  "queued",
+  "delivered",
+]);
+
+function isValidAlertChannelKind(value: unknown): value is AlertChannelKind {
+  return (
+    typeof value === "string" &&
+    (ALERT_CHANNEL_KINDS as readonly string[]).includes(value)
+  );
+}
+
+function isValidDeliveryChannel(value: unknown): value is DeliveryChannel {
+  return (
+    typeof value === "string" &&
+    (DELIVERY_CHANNELS as readonly string[]).includes(value)
+  );
+}
+
+function isValidDriftSourceMode(value: unknown): value is DriftSourceMode {
+  return (
+    typeof value === "string" &&
+    (DRIFT_SOURCE_MODES as readonly string[]).includes(value)
+  );
+}
+
+function isValidEmailAddress(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
 }
 
 function isValidProvider(value: unknown): value is Provider {
@@ -335,6 +397,45 @@ export function createApp(options: CreateAppOptions): Hono {
       fetcher,
       egressMode,
       dnsLookup,
+      onDeadLetter: async (info) => {
+        const endpointRow = getEndpointById(db, info.endpointId);
+        await dispatchWorkspaceAlerts(
+          db,
+          {
+            eventKind: "dead_letter",
+            workspaceId: info.workspaceId,
+            endpointId: info.endpointId,
+            endpointName: endpointRow?.name ?? info.endpointId,
+            provider: endpointRow?.provider,
+            severity: "critical",
+            title: "Webhook Event Moved to Dead Letter Queue",
+            summary: `Event ${info.eventId} moved to dead_letter after ${info.attemptCount} attempts (${info.error}).`,
+            details: {
+              Event: info.eventId,
+              Attempts: info.attemptCount,
+              Error: info.error,
+            },
+          },
+          {
+            fetcher,
+            egressMode,
+            dnsLookup,
+            masterKey,
+            retryBackoffMs: options.alertRetryBackoffMs,
+          },
+        );
+      },
+    });
+
+  const scheduler =
+    options.scheduler ??
+    createDriftScheduler({
+      db,
+      fetcher,
+      egressMode,
+      dnsLookup,
+      masterKey,
+      retryBackoffMs: options.alertRetryBackoffMs,
     });
 
   const auth = createAuthService({
@@ -1192,6 +1293,181 @@ export function createApp(options: CreateAppOptions): Hono {
     return c.json({ event, attempts, deliveryJob });
   });
 
+  app.post("/api/events/bulk-replay", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const endpointId =
+      typeof body.endpointId === "string" && body.endpointId.trim().length > 0
+        ? body.endpointId.trim()
+        : null;
+    if (endpointId) {
+      const endpoint = getEndpointByIdForWorkspace(db, endpointId, ctxAuth.workspace.id);
+      if (!endpoint) {
+        return c.json({ error: "Endpoint not found" }, 404);
+      }
+    }
+
+    let statuses: DeliveryStatus[] = ["failed", "dead_letter"];
+    if (body.statuses !== undefined) {
+      if (!Array.isArray(body.statuses) || body.statuses.length === 0) {
+        return c.json({ error: "statuses must be a non-empty array" }, 400);
+      }
+      const validated: DeliveryStatus[] = [];
+      for (const s of body.statuses) {
+        if (typeof s !== "string" || !BULK_REPLAY_ALLOWED_STATUSES.has(s as DeliveryStatus)) {
+          return c.json(
+            {
+              error: `Unsupported bulk-replay status "${String(s)}". Allowed: failed, dead_letter, pending, queued, delivered`,
+            },
+            400,
+          );
+        }
+        validated.push(s as DeliveryStatus);
+      }
+      statuses = validated;
+    }
+
+    const eventType =
+      typeof body.eventType === "string" && body.eventType.trim().length > 0
+        ? body.eventType.trim()
+        : null;
+    const fromIso =
+      typeof body.from === "string" && body.from.trim().length > 0 ? body.from.trim() : null;
+    const toIso =
+      typeof body.to === "string" && body.to.trim().length > 0 ? body.to.trim() : null;
+
+    if (fromIso && Number.isNaN(Date.parse(fromIso))) {
+      return c.json({ error: "from must be a valid ISO timestamp" }, 400);
+    }
+    if (toIso && Number.isNaN(Date.parse(toIso))) {
+      return c.json({ error: "to must be a valid ISO timestamp" }, 400);
+    }
+
+    const rawLimit = body.limit !== undefined ? Number(body.limit) : 100;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 500) {
+      return c.json({ error: "limit must be an integer between 1 and 500" }, 400);
+    }
+
+    const rawStagger = body.staggerMs !== undefined ? Number(body.staggerMs) : 250;
+    if (!Number.isFinite(rawStagger) || rawStagger < 0 || rawStagger > 5000) {
+      return c.json({ error: "staggerMs must be between 0 and 5000" }, 400);
+    }
+
+    const placeholders = statuses.map(() => "?").join(", ");
+    const conditions: string[] = [
+      "e.workspace_id = ?",
+      "we.signature_valid = 1",
+      "we.is_duplicate = 0",
+      `we.delivery_status IN (${placeholders})`,
+    ];
+    const params: Array<string | number> = [ctxAuth.workspace.id, ...statuses];
+
+    if (endpointId) {
+      conditions.push("we.endpoint_id = ?");
+      params.push(endpointId);
+    }
+    if (eventType) {
+      conditions.push("we.event_type = ?");
+      params.push(eventType);
+    }
+    if (fromIso) {
+      conditions.push("we.created_at >= ?");
+      params.push(fromIso);
+    }
+    if (toIso) {
+      conditions.push("we.created_at <= ?");
+      params.push(toIso);
+    }
+
+    params.push(rawLimit);
+
+    const rows = db
+      .prepare(
+        `SELECT we.*
+         FROM webhook_events we
+         JOIN endpoints e ON e.id = we.endpoint_id
+         WHERE ${conditions.join(" AND ")}
+         ORDER BY we.created_at ASC, we.rowid ASC
+         LIMIT ?`,
+      )
+      .all(...params) as unknown as WebhookEventSqlRow[];
+
+    const nowMs = Date.now();
+    const enqueuedIds: string[] = [];
+    let skippedCount = 0;
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const checkActiveJobStmt = db.prepare(
+        `SELECT id FROM delivery_jobs
+         WHERE event_id = ? AND status IN ('queued', 'processing')
+         LIMIT 1`,
+      );
+      const updateEventStmt = db.prepare(
+        "UPDATE webhook_events SET delivery_status = 'queued' WHERE id = ?",
+      );
+
+      for (const row of rows) {
+        const activeJob = checkActiveJobStmt.get(row.id) as { id: string } | undefined;
+        if (activeJob) {
+          skippedCount += 1;
+          continue;
+        }
+        const nextRunAt = new Date(nowMs + enqueuedIds.length * rawStagger).toISOString();
+        enqueueDeliveryJob(db, {
+          eventId: row.id,
+          endpointId: row.endpoint_id,
+          nextRunAt,
+          maxAttempts: 6,
+        });
+        updateEventStmt.run(row.id);
+        enqueuedIds.push(row.id);
+      }
+
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+
+    if (enqueuedIds.length > 0) {
+      if (syncIngest && rawStagger === 0) {
+        await worker.drainDueJobs();
+      } else {
+        worker.kick();
+      }
+    }
+
+    const result: BulkReplayResult = {
+      matchedCount: rows.length,
+      enqueuedCount: enqueuedIds.length,
+      skippedCount,
+      eventIds: enqueuedIds,
+    };
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "events.bulk_replay",
+      resourceType: "webhook_event",
+      resourceId: endpointId,
+      metadata: {
+        statuses,
+        matchedCount: result.matchedCount,
+        enqueuedCount: result.enqueuedCount,
+        skippedCount: result.skippedCount,
+      },
+    });
+
+    return c.json(result, 202);
+  });
+
   app.post("/api/events/:id/replay", auth.requireAuth("member"), async (c) => {
     const ctxAuth = auth.getAuth(c);
     const id = c.req.param("id");
@@ -1208,6 +1484,43 @@ export function createApp(options: CreateAppOptions): Hono {
     const body = await readOptionalJsonBody(c);
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const rawChannel = body.channel ?? "http";
+    if (!isValidDeliveryChannel(rawChannel)) {
+      return c.json({ error: 'channel must be "http" or "ws_tunnel"' }, 400);
+    }
+
+    if (rawChannel === "ws_tunnel") {
+      if (!options.tunnelGateway) {
+        return c.json(
+          { error: "WebSocket tunnel gateway is unavailable in this server instance" },
+          503,
+        );
+      }
+
+      const triggerSource =
+        typeof body.triggerSource === "string" && body.triggerSource.trim().length > 0
+          ? body.triggerSource.trim()
+          : "tunnel_replay";
+
+      try {
+        const result = await options.tunnelGateway.deliverViaTunnel(endpoint.id, event, {
+          triggerSource,
+        });
+        return c.json({
+          ok: result.attempt.ok,
+          event: result.event,
+          attempt: result.attempt,
+          session: result.session,
+        });
+      } catch (err) {
+        if (err instanceof TunnelUnavailableError) {
+          return c.json({ error: err.message }, 409);
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return c.json({ error: `Tunnel delivery failed: ${message}` }, 502);
+      }
     }
 
     let overrideTargetUrl: string | undefined;
@@ -1476,6 +1789,419 @@ export function createApp(options: CreateAppOptions): Hono {
         Number.isFinite(rawLimit) ? rawLimit : 100,
       ),
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // v1.0 Tunnels, Alert Channels, Scheduled Drift Audits & Retention Maintenance
+  // ---------------------------------------------------------------------------
+
+  app.get("/api/tunnels", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const tunnels = options.tunnelGateway
+      ? options.tunnelGateway.listActiveSessions(ctxAuth.workspace.id)
+      : listActiveTunnelSessionsForWorkspace(db, ctxAuth.workspace.id);
+    return c.json({ tunnels });
+  });
+
+  app.get("/api/alert-channels", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    return c.json({
+      channels: listAlertChannelsForWorkspace(db, ctxAuth.workspace.id, masterKey),
+    });
+  });
+
+  app.post("/api/alert-channels", auth.requireAuth("owner"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const rawKind = body.kind;
+    if (!isValidAlertChannelKind(rawKind)) {
+      return c.json(
+        { error: "kind must be one of: slack, discord, webhook, email" },
+        400,
+      );
+    }
+
+    const label = typeof body.label === "string" ? body.label.trim() : "";
+    if (!label) {
+      return c.json({ error: "label is required" }, 400);
+    }
+
+    let target: string;
+    if (rawKind === "email") {
+      if (!isValidEmailAddress(body.target)) {
+        return c.json({ error: "target must be a valid email address" }, 400);
+      }
+      target = body.target.trim().toLowerCase();
+    } else {
+      const targetCheck = await validateUrlOrError(body.target, "target");
+      if (!targetCheck.ok) {
+        return c.json({ error: targetCheck.error }, targetCheck.status);
+      }
+      target = targetCheck.url;
+    }
+
+    const signingSecret =
+      typeof body.signingSecret === "string" && body.signingSecret.trim().length > 0
+        ? body.signingSecret.trim()
+        : null;
+
+    const channel = createAlertChannelRecord(db, {
+      workspaceId: ctxAuth.workspace.id,
+      kind: rawKind,
+      label,
+      target,
+      signingSecret,
+      enabled: body.enabled !== false,
+      notifyOnDrift: body.notifyOnDrift !== false,
+      notifyOnDlq: body.notifyOnDlq !== false,
+      masterKey,
+    });
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "alert_channel.created",
+      resourceType: "alert_channel",
+      resourceId: channel.id,
+      metadata: { kind: channel.kind, label: channel.label },
+    });
+
+    return c.json({ channel }, 201);
+  });
+
+  app.patch("/api/alert-channels/:id", auth.requireAuth("owner"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const existingRow = getAlertChannelRowByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!existingRow) {
+      return c.json({ error: "Alert channel not found" }, 404);
+    }
+
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const patch: {
+      label?: string;
+      target?: string;
+      signingSecret?: string | null;
+      enabled?: boolean;
+      notifyOnDrift?: boolean;
+      notifyOnDlq?: boolean;
+    } = {};
+
+    if ("label" in body) {
+      if (typeof body.label !== "string" || !body.label.trim()) {
+        return c.json({ error: "label must be a non-empty string" }, 400);
+      }
+      patch.label = body.label.trim();
+    }
+
+    if ("target" in body) {
+      if (existingRow.kind === "email") {
+        if (!isValidEmailAddress(body.target)) {
+          return c.json({ error: "target must be a valid email address" }, 400);
+        }
+        patch.target = body.target.trim().toLowerCase();
+      } else {
+        const targetCheck = await validateUrlOrError(body.target, "target");
+        if (!targetCheck.ok) {
+          return c.json({ error: targetCheck.error }, targetCheck.status);
+        }
+        patch.target = targetCheck.url;
+      }
+    }
+
+    if ("signingSecret" in body) {
+      if (body.signingSecret === null) {
+        patch.signingSecret = null;
+      } else if (typeof body.signingSecret === "string") {
+        patch.signingSecret = body.signingSecret.trim() || null;
+      } else {
+        return c.json({ error: "signingSecret must be a string or null" }, 400);
+      }
+    }
+
+    if ("enabled" in body) {
+      if (typeof body.enabled !== "boolean") {
+        return c.json({ error: "enabled must be a boolean" }, 400);
+      }
+      patch.enabled = body.enabled;
+    }
+    if ("notifyOnDrift" in body) {
+      if (typeof body.notifyOnDrift !== "boolean") {
+        return c.json({ error: "notifyOnDrift must be a boolean" }, 400);
+      }
+      patch.notifyOnDrift = body.notifyOnDrift;
+    }
+    if ("notifyOnDlq" in body) {
+      if (typeof body.notifyOnDlq !== "boolean") {
+        return c.json({ error: "notifyOnDlq must be a boolean" }, 400);
+      }
+      patch.notifyOnDlq = body.notifyOnDlq;
+    }
+
+    const updated = updateAlertChannelRecord(db, id, ctxAuth.workspace.id, patch, masterKey);
+    if (!updated) {
+      return c.json({ error: "Alert channel not found" }, 404);
+    }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "alert_channel.updated",
+      resourceType: "alert_channel",
+      resourceId: updated.id,
+    });
+
+    return c.json({ channel: updated });
+  });
+
+  app.delete("/api/alert-channels/:id", auth.requireAuth("owner"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const deleted = deleteAlertChannelRecord(db, id, ctxAuth.workspace.id);
+    if (!deleted) {
+      return c.json({ error: "Alert channel not found" }, 404);
+    }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "alert_channel.deleted",
+      resourceType: "alert_channel",
+      resourceId: id,
+    });
+
+    return c.json({ deleted: true, id });
+  });
+
+  app.post("/api/alert-channels/:id/test", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const row = getAlertChannelRowByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!row) {
+      return c.json({ error: "Alert channel not found" }, 404);
+    }
+
+    const delivery = await dispatchSingleAlertChannel(
+      db,
+      row,
+      {
+        eventKind: "test",
+        workspaceId: ctxAuth.workspace.id,
+        severity: "info",
+        title: "Test Alert from HookLedger",
+        summary: `Verified alert delivery to "${row.label}" (${row.kind}).`,
+        details: {
+          Channel: row.label,
+          Kind: row.kind,
+        },
+      },
+      {
+        fetcher,
+        egressMode,
+        dnsLookup,
+        masterKey,
+        retryBackoffMs: options.alertRetryBackoffMs,
+      },
+    );
+
+    return c.json({ delivery });
+  });
+
+  app.get("/api/alert-deliveries", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const rawLimit = Number(c.req.query("limit") ?? 50);
+    return c.json({
+      deliveries: listAlertDeliveriesForWorkspace(
+        db,
+        ctxAuth.workspace.id,
+        Number.isFinite(rawLimit) ? rawLimit : 50,
+      ),
+    });
+  });
+
+  app.get("/api/drift-schedules", auth.requireAuth("readonly"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    return c.json({
+      schedules: listDriftSchedulesForWorkspace(db, ctxAuth.workspace.id),
+    });
+  });
+
+  app.put("/api/endpoints/:id/drift-schedule", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    let enabled: boolean | undefined;
+    if ("enabled" in body) {
+      if (typeof body.enabled !== "boolean") {
+        return c.json({ error: "enabled must be a boolean" }, 400);
+      }
+      enabled = body.enabled;
+    }
+
+    let intervalMinutes: number | undefined;
+    if ("intervalMinutes" in body || "interval_minutes" in body) {
+      const rawInterval = Number(body.intervalMinutes ?? body.interval_minutes);
+      if (!Number.isInteger(rawInterval) || rawInterval < 5 || rawInterval > 43_200) {
+        return c.json(
+          { error: "intervalMinutes must be an integer between 5 and 43200" },
+          400,
+        );
+      }
+      intervalMinutes = rawInterval;
+    }
+
+    let sourceMode: DriftSourceMode | undefined;
+    if ("sourceMode" in body || "source_mode" in body) {
+      const rawMode = body.sourceMode ?? body.source_mode;
+      if (!isValidDriftSourceMode(rawMode)) {
+        return c.json(
+          { error: "sourceMode must be one of: webhook_ledger, provider_api, hybrid" },
+          400,
+        );
+      }
+      sourceMode = rawMode;
+    }
+
+    const nextRunAt =
+      typeof body.nextRunAt === "string" && !Number.isNaN(Date.parse(body.nextRunAt))
+        ? new Date(body.nextRunAt).toISOString()
+        : undefined;
+
+    const schedule = upsertDriftSchedule(db, {
+      workspaceId: ctxAuth.workspace.id,
+      endpointId: endpoint.id,
+      enabled,
+      intervalMinutes,
+      sourceMode,
+      nextRunAt,
+    });
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "drift_schedule.upserted",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+      metadata: {
+        enabled: schedule.enabled,
+        intervalMinutes: schedule.intervalMinutes,
+        sourceMode: schedule.sourceMode,
+      },
+    });
+
+    return c.json({ schedule });
+  });
+
+  app.post("/api/endpoints/:id/drift-schedule/run", auth.requireAuth("member"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const existingSchedule = getDriftScheduleByEndpointForWorkspace(
+      db,
+      endpoint.id,
+      ctxAuth.workspace.id,
+    );
+    if (!existingSchedule) {
+      return c.json({ error: "No drift schedule configured for this endpoint" }, 404);
+    }
+
+    const result = await scheduler.runScheduleByEndpointId(endpoint.id);
+    return c.json({ result });
+  });
+
+  app.delete("/api/endpoints/:id/drift-schedule", auth.requireAuth("member"), (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const id = c.req.param("id");
+    const endpoint = getEndpointByIdForWorkspace(db, id, ctxAuth.workspace.id);
+    if (!endpoint) {
+      return c.json({ error: "Endpoint not found" }, 404);
+    }
+
+    const deleted = deleteDriftScheduleForWorkspace(db, endpoint.id, ctxAuth.workspace.id);
+    if (!deleted) {
+      return c.json({ error: "Drift schedule not found" }, 404);
+    }
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "drift_schedule.deleted",
+      resourceType: "endpoint",
+      resourceId: endpoint.id,
+    });
+
+    return c.json({ deleted: true, endpointId: endpoint.id });
+  });
+
+  app.post("/api/maintenance/purge", auth.requireAuth("owner"), async (c) => {
+    const ctxAuth = auth.getAuth(c);
+    const body = await readOptionalJsonBody(c);
+    if (!body) {
+      return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    let retentionDays: number | undefined;
+    if (body.retentionDays !== undefined) {
+      const parsed = Number(body.retentionDays);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 3650) {
+        return c.json({ error: "retentionDays must be an integer between 1 and 3650" }, 400);
+      }
+      retentionDays = parsed;
+    }
+
+    const result = runRetentionPurge(db, {
+      workspaceId: ctxAuth.workspace.id,
+      retentionDays,
+    });
+
+    const actor = actorFromAuth(ctxAuth);
+    writeAuditLog(db, {
+      workspaceId: ctxAuth.workspace.id,
+      actorType: actor.actorType,
+      actorId: actor.actorId,
+      action: "maintenance.retention_purge",
+      resourceType: "workspace",
+      resourceId: ctxAuth.workspace.id,
+      metadata: {
+        retentionDays: result.retentionDays,
+        deletedEvents: result.deletedEvents,
+        deletedAlertDeliveries: result.deletedAlertDeliveries,
+        deletedTunnelSessions: result.deletedTunnelSessions,
+      },
+    });
+
+    return c.json({ result });
   });
 
   mountDemoRoutes(app, demoState);

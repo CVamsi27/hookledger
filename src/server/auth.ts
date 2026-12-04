@@ -294,10 +294,10 @@ export function revokeApiKey(
   return Number(result.changes) === 1;
 }
 
-function authenticateBearerApiKey(
+export function authenticateBearerApiKey(
   db: DatabaseSync,
   rawBearerToken: string,
-  authMode: AuthMode,
+  authMode: AuthMode = resolveAuthMode(),
 ): AuthContext | null {
   if (!rawBearerToken.startsWith("hl_key_")) {
     return null;

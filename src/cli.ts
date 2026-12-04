@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import type {
   DeliveryAttemptRecord,
   DriftAuditRecord,
@@ -6,13 +7,14 @@ import type {
 
 const DEFAULT_SERVER = "http://127.0.0.1:4521";
 
-interface ParsedArgs {
+export interface ParsedArgs {
   command: string | null;
   targetId: string | null;
   toUrl: string | null;
   serverUrl: string;
   apiKey: string | null;
   json: boolean;
+  once: boolean;
   help: boolean;
 }
 
@@ -22,23 +24,26 @@ function printUsage(): void {
 Usage:
   node src/cli.ts replay <eventId> [--to <url>] [--server <url>] [--api-key <key>] [--json]
   node src/cli.ts drift <endpointId> [--server <url>] [--api-key <key>] [--json]
+  node src/cli.ts listen <endpointId> --to <localUrl> [--server <url>] [--api-key <key>] [--once] [--json]
 
 Options:
-  --to <url>       Override target URL (e.g. http://localhost:3000/webhooks/stripe)
+  --to <url>       Target HTTP URL (required for listen, optional override for replay)
   --server <url>   HookLedger API base URL (default: ${DEFAULT_SERVER})
   --api-key <key>  Workspace API key (or set HOOKLEDGER_API_KEY env var)
-  --json           Print raw JSON response
+  --once           Exit cleanly after forwarding a single tunneled event (listen only)
+  --json           Print raw JSON / NDJSON output
   -h, --help       Show help
 `);
 }
 
-function parseCliArgs(argv: string[]): ParsedArgs {
+export function parseCliArgs(argv: string[]): ParsedArgs {
   let command: string | null = null;
   let targetId: string | null = null;
   let toUrl: string | null = null;
   let serverUrl = process.env.HOOKLEDGER_SERVER ?? DEFAULT_SERVER;
   let apiKey = process.env.HOOKLEDGER_API_KEY?.trim() || null;
   let json = false;
+  let once = false;
   let help = false;
 
   const positionals: string[] = [];
@@ -51,6 +56,10 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     }
     if (arg === "--json") {
       json = true;
+      continue;
+    }
+    if (arg === "--once") {
+      once = true;
       continue;
     }
     if (arg === "--to") {
@@ -137,6 +146,7 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     serverUrl: serverUrl.replace(/\/+$/, ""),
     apiKey,
     json,
+    once,
     help,
   };
 }
@@ -260,6 +270,236 @@ async function runDrift(args: ParsedArgs): Promise<void> {
   }
 }
 
+export function buildTunnelWsUrl(serverUrl: string, endpointId: string): string {
+  const parsed = new URL(serverUrl);
+  const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  return `${wsProtocol}//${parsed.host}${basePath}/ws/tunnel/${encodeURIComponent(endpointId)}`;
+}
+
+export async function runListen(args: ParsedArgs): Promise<void> {
+  if (!args.targetId) {
+    throw new Error("Missing <endpointId>. Usage: listen <endpointId> --to <localUrl>");
+  }
+  if (!args.toUrl) {
+    throw new Error("Missing --to <localUrl>. Usage: listen <endpointId> --to <localUrl>");
+  }
+
+  const endpointId = args.targetId;
+  const localUrl = args.toUrl;
+  const wsUrl = buildTunnelWsUrl(args.serverUrl, endpointId);
+  let stopping = false;
+  let attempt = 0;
+
+  const onSigInt = () => {
+    stopping = true;
+  };
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigInt);
+
+  try {
+    while (!stopping) {
+      attempt += 1;
+      const shouldContinue = await new Promise<boolean>((resolve, reject) => {
+        const ws = new WebSocket(wsUrl);
+        let ready = false;
+        let handledOne = false;
+        let activeFetches = 0;
+
+        const stopListener = () => {
+          stopping = true;
+          try {
+            ws.close(1000, "CLI shutting down");
+          } catch {
+            // Ignore close failures during shutdown.
+          }
+        };
+        process.once("SIGINT", stopListener);
+        process.once("SIGTERM", stopListener);
+
+        const cleanupListeners = () => {
+          process.off("SIGINT", stopListener);
+          process.off("SIGTERM", stopListener);
+        };
+
+        ws.addEventListener("open", () => {
+          ws.send(
+            JSON.stringify({
+              type: "auth",
+              apiKey: args.apiKey ?? undefined,
+              localTargetUrl: localUrl,
+            }),
+          );
+        });
+
+        ws.addEventListener("message", async (evt) => {
+          let msg: Record<string, unknown>;
+          try {
+            const parsed = JSON.parse(String(evt.data)) as unknown;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return;
+            }
+            msg = parsed as Record<string, unknown>;
+          } catch {
+            return;
+          }
+
+          if (msg.type === "error") {
+            const errText =
+              typeof msg.error === "string" ? msg.error : "Tunnel rejected by server";
+            cleanupListeners();
+            try {
+              ws.close(4000, errText);
+            } catch {
+              // Ignore close failures.
+            }
+            reject(new Error(errText));
+            return;
+          }
+
+          if (msg.type === "ready") {
+            ready = true;
+            attempt = 0;
+            const sessionId = typeof msg.sessionId === "string" ? msg.sessionId : "unknown";
+            if (args.json) {
+              console.log(
+                JSON.stringify({
+                  type: "ready",
+                  sessionId,
+                  endpointId,
+                  localTargetUrl: localUrl,
+                }),
+              );
+            } else {
+              console.log(
+                `Tunnel connected (${sessionId}) -> forwarding ${endpointId} to ${localUrl}`,
+              );
+            }
+            return;
+          }
+
+          if (msg.type === "deliver_request" && typeof msg.requestId === "string") {
+            activeFetches += 1;
+            const requestId = msg.requestId;
+            const eventId = typeof msg.eventId === "string" ? msg.eventId : "unknown";
+            const eventType = typeof msg.eventType === "string" ? msg.eventType : "unknown";
+            const rawBody = typeof msg.rawBody === "string" ? msg.rawBody : "";
+            const headersObj: Record<string, string> = {};
+            if (msg.headers && typeof msg.headers === "object" && !Array.isArray(msg.headers)) {
+              for (const [k, v] of Object.entries(msg.headers as Record<string, unknown>)) {
+                if (typeof v === "string") {
+                  headersObj[k] = v;
+                }
+              }
+            }
+
+            const startedAt = performance.now();
+            let httpStatus: number | null = null;
+            let ok = false;
+            let responseBody: string | null = null;
+            let errorMessage: string | null = null;
+
+            try {
+              const localRes = await fetch(localUrl, {
+                method: "POST",
+                headers: headersObj,
+                body: rawBody,
+              });
+              httpStatus = localRes.status;
+              ok = localRes.ok;
+              const text = await localRes.text();
+              responseBody = text.length > 4000 ? `${text.slice(0, 4000)}…` : text;
+              if (!ok) {
+                errorMessage = `HTTP ${localRes.status} ${localRes.statusText || ""}`.trim();
+              }
+            } catch (err) {
+              ok = false;
+              errorMessage = err instanceof Error ? err.message : String(err);
+            } finally {
+              activeFetches -= 1;
+            }
+
+            const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+            ws.send(
+              JSON.stringify({
+                type: "deliver_response",
+                requestId,
+                httpStatus,
+                ok,
+                latencyMs,
+                responseBody,
+                errorMessage,
+              }),
+            );
+
+            if (args.json) {
+              console.log(
+                JSON.stringify({
+                  type: "delivered",
+                  eventId,
+                  eventType,
+                  httpStatus,
+                  ok,
+                  latencyMs,
+                  localTargetUrl: localUrl,
+                }),
+              );
+            } else {
+              console.log(
+                `[${ok ? "OK" : "ERR"}] ${eventType} (${eventId}) -> ${localUrl} HTTP ${httpStatus ?? "err"} (${latencyMs}ms)`,
+              );
+            }
+
+            if (args.once && !handledOne) {
+              handledOne = true;
+              stopping = true;
+              setTimeout(() => {
+                if (activeFetches === 0) {
+                  try {
+                    ws.close(1000, "Completed --once delivery");
+                  } catch {
+                    // Ignore close error.
+                  }
+                }
+              }, 25);
+            }
+          }
+        });
+
+        ws.addEventListener("close", (closeEvt) => {
+          cleanupListeners();
+          if (stopping || handledOne || closeEvt.code === 1000) {
+            resolve(false);
+            return;
+          }
+          if (!ready && closeEvt.code >= 4000) {
+            reject(new Error(closeEvt.reason || `Tunnel closed (${closeEvt.code})`));
+            return;
+          }
+          resolve(true);
+        });
+
+        ws.addEventListener("error", () => {
+          // Handled via close listener unless still unopened.
+        });
+      });
+
+      if (!shouldContinue || stopping) {
+        break;
+      }
+
+      const delayMs = Math.min(5_000, 1_000 * attempt);
+      if (!args.json) {
+        console.log(`Tunnel disconnected; reconnecting in ${delayMs}ms...`);
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigInt);
+  }
+}
+
 async function main(): Promise<void> {
   const args = parseCliArgs(process.argv.slice(2));
   if (args.help || !args.command) {
@@ -278,12 +518,22 @@ async function main(): Promise<void> {
     await runDrift(args);
     return;
   }
+  if (args.command === "listen") {
+    await runListen(args);
+    return;
+  }
 
   throw new Error(`Unknown command: ${args.command}`);
 }
 
-main().catch((err) => {
-  const message = err instanceof Error ? err.message : String(err);
-  console.error(`Error: ${message}`);
-  process.exit(1);
-});
+const isCliMain =
+  process.argv[1] !== undefined &&
+  realpathSync(process.argv[1]) === realpathSync(import.meta.filename);
+
+if (isCliMain) {
+  main().catch((err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`Error: ${message}`);
+    process.exit(1);
+  });
+}

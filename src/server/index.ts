@@ -1,12 +1,19 @@
 import { realpathSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { serve } from "@hono/node-server";
+import { dispatchWorkspaceAlerts } from "./alerts.ts";
 import { createApp } from "./app.ts";
 import type { AuthMode } from "./auth.ts";
 import type { MasterKeyInput } from "./crypto.ts";
-import { createDatabase } from "./db.ts";
+import {
+  createDatabase,
+  getEndpointById,
+  markAllConnectedTunnelsDisconnected,
+} from "./db.ts";
 import { createDemoState } from "./demo.ts";
 import type { DnsLookupFn, EgressMode } from "./egress.ts";
+import { createDriftScheduler } from "./scheduler.ts";
+import { createTunnelGateway } from "./tunnel.ts";
 import { createDeliveryWorker } from "./worker.ts";
 
 export interface StartServerOptions {
@@ -27,12 +34,16 @@ export interface StartServerOptions {
   maxAttempts?: number;
   circuitFailureThreshold?: number;
   circuitCooldownMs?: number;
+  tunnelDefaultTimeoutMs?: number;
+  schedulerPollIntervalMs?: number;
+  alertRetryBackoffMs?: number[];
 }
 
 export async function startServer(options?: StartServerOptions) {
   const port = options?.port ?? (Number(process.env.PORT) || 4521);
   const hostname = options?.hostname ?? (process.env.HOST ?? "127.0.0.1");
   const db = createDatabase(options?.dbPath);
+  markAllConnectedTunnelsDisconnected(db);
   const demoState = createDemoState();
 
   const worker = createDeliveryWorker({
@@ -46,6 +57,50 @@ export async function startServer(options?: StartServerOptions) {
     maxAttempts: options?.maxAttempts,
     circuitFailureThreshold: options?.circuitFailureThreshold,
     circuitCooldownMs: options?.circuitCooldownMs,
+    onDeadLetter: async (info) => {
+      const endpointRow = getEndpointById(db, info.endpointId);
+      await dispatchWorkspaceAlerts(
+        db,
+        {
+          eventKind: "dead_letter",
+          workspaceId: info.workspaceId,
+          endpointId: info.endpointId,
+          endpointName: endpointRow?.name ?? info.endpointId,
+          provider: endpointRow?.provider,
+          severity: "critical",
+          title: "Webhook Event Moved to Dead Letter Queue",
+          summary: `Event ${info.eventId} moved to dead_letter after ${info.attemptCount} attempts (${info.error}).`,
+          details: {
+            Event: info.eventId,
+            Attempts: info.attemptCount,
+            Error: info.error,
+          },
+        },
+        {
+          fetcher: options?.fetcher,
+          egressMode: options?.egressMode,
+          dnsLookup: options?.dnsLookup,
+          masterKey: options?.masterKey,
+          retryBackoffMs: options?.alertRetryBackoffMs,
+        },
+      );
+    },
+  });
+
+  const tunnelGateway = createTunnelGateway({
+    db,
+    authMode: options?.authMode,
+    defaultTimeoutMs: options?.tunnelDefaultTimeoutMs,
+  });
+
+  const scheduler = createDriftScheduler({
+    db,
+    fetcher: options?.fetcher,
+    egressMode: options?.egressMode,
+    dnsLookup: options?.dnsLookup,
+    masterKey: options?.masterKey,
+    pollIntervalMs: options?.schedulerPollIntervalMs,
+    retryBackoffMs: options?.alertRetryBackoffMs,
   });
 
   let actualPort = port;
@@ -66,6 +121,9 @@ export async function startServer(options?: StartServerOptions) {
     authMode: options?.authMode,
     sessionSecret: options?.sessionSecret,
     worker,
+    tunnelGateway,
+    scheduler,
+    alertRetryBackoffMs: options?.alertRetryBackoffMs,
     syncIngest: options?.syncIngest,
   });
 
@@ -83,18 +141,25 @@ export async function startServer(options?: StartServerOptions) {
     );
   });
 
+  tunnelGateway.attach(server);
   worker.start();
+  scheduler.start();
 
   return {
     app,
     db,
     demoState,
     worker,
+    tunnelGateway,
+    scheduler,
     server,
     port: actualPort,
     hostname,
     baseUrl: getBaseUrl(),
     close: async () => {
+      tunnelGateway.closeAll();
+      tunnelGateway.detach(server);
+      await scheduler.stop();
       await worker.stop();
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

@@ -18,6 +18,14 @@ export const DEFAULT_BACKOFF_SCHEDULE_MS = [
   21_600_000,
 ] as const;
 
+export interface DeadLetterNotification {
+  eventId: string;
+  endpointId: string;
+  workspaceId: string;
+  error: string;
+  attemptCount: number;
+}
+
 export interface DeliveryWorkerOptions {
   db: DatabaseSync;
   fetcher?: typeof fetch;
@@ -31,6 +39,7 @@ export interface DeliveryWorkerOptions {
   circuitCooldownMs?: number;
   workerId?: string;
   now?: () => Date;
+  onDeadLetter?: (info: DeadLetterNotification) => void | Promise<void>;
 }
 
 export interface DeliveryWorker {
@@ -241,6 +250,7 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
           ? Math.min(job.maxAttempts, configuredMaxAttempts)
           : job.maxAttempts;
 
+      let deadLetterInfo: DeadLetterNotification | null = null;
       db.exec("BEGIN IMMEDIATE");
       try {
         if (ok) {
@@ -287,6 +297,7 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
           }
 
           if (nextAttemptCount >= effectiveMaxAttempts) {
+            const finalErr = lastError ?? "Max delivery attempts reached";
             db.prepare(
               `UPDATE delivery_jobs
                SET status = 'dead_letter',
@@ -296,11 +307,18 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
                    last_error = ?,
                    updated_at = ?
                WHERE id = ?`,
-            ).run(nextAttemptCount, lastError ?? "Max delivery attempts reached", finishIso, job.id);
+            ).run(nextAttemptCount, finalErr, finishIso, job.id);
 
             db.prepare("UPDATE webhook_events SET delivery_status = 'dead_letter' WHERE id = ?").run(
               event.id,
             );
+            deadLetterInfo = {
+              eventId: event.id,
+              endpointId: endpoint.id,
+              workspaceId: endpoint.workspaceId,
+              error: finalErr,
+              attemptCount: nextAttemptCount,
+            };
           } else {
             const delayMs = computeBackoffDelayMs(
               nextAttemptCount,
@@ -333,6 +351,10 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
       } catch (err) {
         db.exec("ROLLBACK");
         throw err;
+      }
+
+      if (deadLetterInfo && options.onDeadLetter) {
+        await Promise.resolve(options.onDeadLetter(deadLetterInfo)).catch(() => undefined);
       }
 
       return true;

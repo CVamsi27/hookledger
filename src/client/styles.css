@@ -1047,6 +1047,55 @@ tr:last-child td {
   color: var(--emerald);
 }
 
+.pill-channel-ws_tunnel {
+  background: var(--accent-soft);
+  border-color: rgba(56, 189, 248, 0.38);
+  color: var(--accent);
+}
+
+.pill-channel-http {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.ops-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.ops-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ops-item-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ops-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ops-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 /* Endpoint Inline Edit Form */
 .edit-endpoint-form {
   padding: 14px;
@@ -1088,7 +1137,8 @@ tr:last-child td {
 
 @media (max-width: 980px) {
   .inbox-layout,
-  .endpoints-grid {
+  .endpoints-grid,
+  .ops-grid {
     grid-template-columns: 1fr;
   }
 
