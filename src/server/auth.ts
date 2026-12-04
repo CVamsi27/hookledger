@@ -51,6 +51,10 @@ export interface AuthOptions {
   authMode?: AuthMode;
   masterKey?: MasterKeyInput;
   sessionSecret?: string;
+  fetcher?: typeof fetch;
+  resendApiKey?: string;
+  emailFrom?: string;
+  appUrl?: string;
 }
 
 export function resolveAuthMode(override?: AuthMode): AuthMode {
@@ -188,6 +192,21 @@ function resolveRequestHost(c: Context): string | null {
   } catch {
     return null;
   }
+}
+
+function resolvePublicOrigin(c: Context, appUrlOverride?: string): string {
+  const explicit = appUrlOverride?.trim() || process.env.HOOKLEDGER_APP_URL?.trim();
+  if (explicit) {
+    return explicit.replace(/\/+$/, "");
+  }
+  const proto =
+    c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() ||
+    (isHttpsRequest(c) ? "https" : "http");
+  const host = resolveRequestHost(c);
+  if (host) {
+    return `${proto}://${host}`;
+  }
+  return new URL(c.req.url).origin;
 }
 
 function checkCsrfOrigin(c: Context): { ok: true } | { ok: false; reason: string } {
@@ -525,11 +544,45 @@ export function createAuthService(options: AuthOptions) {
         ) VALUES (?, ?, ?, NULL, ?, NULL, ?)`,
       ).run(id, email, tokenHash, expiresAt, createdAt);
 
+      const resendApiKey =
+        options.resendApiKey?.trim() || process.env.RESEND_API_KEY?.trim() || "";
+      let emailDelivered = false;
+      if (resendApiKey) {
+        const fetcher = options.fetcher ?? fetch;
+        const emailFrom =
+          options.emailFrom?.trim() ||
+          process.env.HOOKLEDGER_EMAIL_FROM?.trim() ||
+          "HookLedger <auth@hookledger.dev>";
+        const origin = resolvePublicOrigin(c, options.appUrl);
+        const magicLinkUrl = `${origin}/?magicToken=${encodeURIComponent(rawToken)}`;
+        try {
+          const mailRes = await fetcher("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${resendApiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              from: emailFrom,
+              to: [email],
+              subject: "Sign in to HookLedger",
+              text: `Sign in to HookLedger:\n\n${magicLinkUrl}\n\nVerification token: ${rawToken}\nExpires: ${expiresAt}`,
+              html: `<p>Sign in to <strong>HookLedger</strong>:</p><p><a href="${magicLinkUrl}">Complete Sign-In</a></p><p>Or paste token: <code>${rawToken}</code></p><p>Expires at ${expiresAt}.</p>`,
+            }),
+            signal: AbortSignal.timeout(10_000),
+          });
+          emailDelivered = mailRes.ok;
+        } catch {
+          emailDelivered = false;
+        }
+      }
+
       const isProd = process.env.NODE_ENV === "production";
       return c.json({
         ok: true,
         email,
         expiresAt,
+        emailDelivered,
         ...(isProd ? {} : { devToken: rawToken }),
       });
     });

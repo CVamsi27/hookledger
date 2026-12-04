@@ -262,7 +262,7 @@ export async function dispatchSingleAlertChannel(
       options.resendApiKey?.trim() || process.env.RESEND_API_KEY?.trim() || "";
     const emailFrom =
       options.emailFrom?.trim() ||
-      process.env.SCOPELOCK_EMAIL_FROM?.trim() ||
+      process.env.HOOKLEDGER_EMAIL_FROM?.trim() ||
       "HookLedger <alerts@hookledger.dev>";
 
     if (!resendApiKey) {

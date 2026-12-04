@@ -8,8 +8,13 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/api": "http://127.0.0.1:4521",
+      "/healthz": "http://127.0.0.1:4521",
       "/ingest": "http://127.0.0.1:4521",
       "/demo": "http://127.0.0.1:4521",
+      "/ws": {
+        target: "http://127.0.0.1:4521",
+        ws: true,
+      },
     },
   },
   build: {

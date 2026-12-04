@@ -122,7 +122,8 @@ Copy [`.env.example`](./.env.example) to `.env` for local or container configura
 | `HOOKLEDGER_SESSION_SECRET` | Derived from master key | Optional explicit HMAC signing secret for `hookledger_session` cookies |
 | `HOOKLEDGER_EGRESS_MODE` | `permissive` | Set to `strict` for DNS-validated SSRF IP/hostname/redirect blocking on webhooks, snapshots, and alerts |
 | `HOOKLEDGER_RETENTION_DAYS` | `30` | Default retention window (days) used by `POST /api/maintenance/purge` |
-| `RESEND_API_KEY` / `SCOPELOCK_EMAIL_FROM` | unset | Optional Resend credentials for email alert channels |
+| `RESEND_API_KEY` / `HOOKLEDGER_EMAIL_FROM` | unset | Optional Resend credentials for magic sign-in & email alert channels |
+| `HOOKLEDGER_APP_URL` | Request origin | Public base URL used inside emailed magic sign-in links |
 | `HOOKLEDGER_SYNC_INGEST` | `false` | Set `true` to drain due delivery jobs inline before returning `202 Accepted` |
 
 ---

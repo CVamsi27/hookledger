@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import type {
   DeliveryAttemptRecord,
@@ -22,9 +23,10 @@ function printUsage(): void {
   console.log(`HookLedger CLI
 
 Usage:
-  node src/cli.ts replay <eventId> [--to <url>] [--server <url>] [--api-key <key>] [--json]
-  node src/cli.ts drift <endpointId> [--server <url>] [--api-key <key>] [--json]
-  node src/cli.ts listen <endpointId> --to <localUrl> [--server <url>] [--api-key <key>] [--once] [--json]
+  hookledger replay <eventId> [--to <url>] [--server <url>] [--api-key <key>] [--json]
+  hookledger drift <endpointId> [--server <url>] [--api-key <key>] [--json]
+  hookledger listen <endpointId> --to <localUrl> [--server <url>] [--api-key <key>] [--once] [--json]
+  (or run via: node src/cli.ts <command> ...)
 
 Options:
   --to <url>       Target HTTP URL (required for listen, optional override for replay)

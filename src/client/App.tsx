@@ -286,6 +286,33 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const urlMagicToken = params.get("magicToken")?.trim() ?? "";
+    if (urlMagicToken) {
+      params.delete("magicToken");
+      const cleanQuery = params.toString();
+      const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${window.location.hash}`;
+      window.history.replaceState({}, "", cleanUrl);
+      void (async () => {
+        setAuthLoading(true);
+        try {
+          await apiJson<{ ok: boolean }>("/api/auth/verify", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: urlMagicToken }),
+          });
+          setAuthNotice(null);
+        } catch (err) {
+          setAuthNotice({
+            kind: "error",
+            text: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          await loadAuth();
+        }
+      })();
+      return;
+    }
     void loadAuth();
   }, [loadAuth]);
 
@@ -317,6 +344,19 @@ export function App() {
       setTunnels([]);
     }
   }, []);
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "hidden") {
+        return;
+      }
+      void loadTunnels();
+    }, 5000);
+    return () => clearInterval(intervalId);
+  }, [isAuthenticated, loadTunnels]);
 
   const loadOpsData = useCallback(async () => {
     try {
@@ -2482,6 +2522,9 @@ export function App() {
                             {ep.hasProviderApiKey && (
                               <span className="pill pill-delivered">Provider Read Key Set</span>
                             )}
+                            {tunnels.some((tun) => tun.endpointId === ep.id) && (
+                              <span className="pill pill-channel-ws_tunnel">Tunnel Live</span>
+                            )}
                           </div>
                           <div className="cell-sub mono">{ep.id}</div>
                         </div>
@@ -2989,40 +3032,45 @@ export function App() {
                   </button>
                 </form>
 
-                {driftSchedules.map((sch) => (
-                  <div key={sch.id} className="ops-item-card">
-                    <div className="ops-item-top">
-                      <span className="mono">
-                        <strong>{sch.endpointId}</strong> · {sch.intervalMinutes}m
-                      </span>
-                      <span className={`pill pill-source-${sch.sourceMode} mono`}>
-                        {sch.sourceMode}
-                      </span>
+                {driftSchedules.map((sch) => {
+                  const endpointName =
+                    endpoints.find((ep) => ep.id === sch.endpointId)?.name ?? sch.endpointId;
+                  return (
+                    <div key={sch.id} className="ops-item-card">
+                      <div className="ops-item-top">
+                        <span>
+                          <strong>{endpointName}</strong>{" "}
+                          <span className="mono cell-sub">· {sch.intervalMinutes}m</span>
+                        </span>
+                        <span className={`pill pill-source-${sch.sourceMode} mono`}>
+                          {sch.sourceMode}
+                        </span>
+                      </div>
+                      <div className="cell-sub mono">
+                        {sch.endpointId} · Next: {formatDateTime(sch.nextRunAt)}
+                        {sch.lastRunAt ? ` · Last: ${formatDateTime(sch.lastRunAt)}` : ""}
+                      </div>
+                      {sch.lastError && <div className="attempt-error">{sch.lastError}</div>}
+                      <div className="ops-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busyKey === `sched-run:${sch.endpointId}`}
+                          onClick={() => handleRunDriftSchedule(sch.endpointId)}
+                        >
+                          {busyKey === `sched-run:${sch.endpointId}` ? "Running…" : "Run Now"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-danger"
+                          onClick={() => handleDeleteDriftSchedule(sch.endpointId)}
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
-                    <div className="cell-sub mono">
-                      Next Run: {formatDateTime(sch.nextRunAt)}
-                      {sch.lastRunAt ? ` · Last: ${formatDateTime(sch.lastRunAt)}` : ""}
-                    </div>
-                    {sch.lastError && <div className="attempt-error">{sch.lastError}</div>}
-                    <div className="ops-actions">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={busyKey === `sched-run:${sch.endpointId}`}
-                        onClick={() => handleRunDriftSchedule(sch.endpointId)}
-                      >
-                        {busyKey === `sched-run:${sch.endpointId}` ? "Running…" : "Run Now"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-danger"
-                        onClick={() => handleDeleteDriftSchedule(sch.endpointId)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
 
                 <div className="ops-item-card">
                   <div className="ops-item-top">
@@ -3032,17 +3080,22 @@ export function App() {
                     <div className="cell-sub">
                       No active tunnels. Run{" "}
                       <span className="mono">
-                        node src/cli.ts listen &lt;endpointId&gt; --to http://localhost:3000/webhooks
+                        node src/cli.ts listen {endpoints[0]?.id ?? "<endpointId>"} --to
+                        http://localhost:3000/webhooks
                       </span>
                     </div>
                   ) : (
-                    tunnels.map((tun) => (
-                      <div key={tun.id} className="cell-sub mono">
-                        <span className="pill pill-channel-ws_tunnel">connected</span>{" "}
-                        {tun.endpointId} → {tun.localTargetUrl} (hb{" "}
-                        {formatTime(tun.lastHeartbeatAt)})
-                      </div>
-                    ))
+                    tunnels.map((tun) => {
+                      const epName =
+                        endpoints.find((ep) => ep.id === tun.endpointId)?.name ?? tun.endpointId;
+                      return (
+                        <div key={tun.id} className="cell-sub mono">
+                          <span className="pill pill-channel-ws_tunnel">connected</span>{" "}
+                          <strong>{epName}</strong> ({tun.endpointId}) → {tun.localTargetUrl} (hb{" "}
+                          {formatTime(tun.lastHeartbeatAt)})
+                        </div>
+                      );
+                    })
                   )}
                 </div>
 
@@ -3095,21 +3148,25 @@ export function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {alertDeliveries.map((d) => (
-                      <tr key={d.id}>
-                        <td className="mono">{d.eventKind}</td>
-                        <td className="mono">{d.channelId}</td>
-                        <td>
-                          <span
-                            className={`pill ${d.status === "sent" ? "pill-delivered" : "pill-failed"}`}
-                          >
-                            {d.status}
-                          </span>
-                        </td>
-                        <td className="mono">{d.httpStatus ?? (d.errorMessage || "ok")}</td>
-                        <td className="mono">{formatTime(d.createdAt)}</td>
-                      </tr>
-                    ))}
+                    {alertDeliveries.map((d) => {
+                      const channelLabel =
+                        alertChannels.find((ch) => ch.id === d.channelId)?.label ?? d.channelId;
+                      return (
+                        <tr key={d.id}>
+                          <td className="mono">{d.eventKind}</td>
+                          <td>{channelLabel}</td>
+                          <td>
+                            <span
+                              className={`pill ${d.status === "sent" ? "pill-delivered" : "pill-failed"}`}
+                            >
+                              {d.status}
+                            </span>
+                          </td>
+                          <td className="mono">{d.httpStatus ?? (d.errorMessage || "ok")}</td>
+                          <td className="mono">{formatTime(d.createdAt)}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

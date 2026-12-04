@@ -145,8 +145,16 @@ export async function forwardEvent(
     db.prepare(
       `UPDATE delivery_jobs
        SET status = 'succeeded', locked_by = NULL, locked_at = NULL, last_error = NULL, updated_at = ?
-       WHERE event_id = ? AND status IN ('queued', 'failed_retrying')`,
+       WHERE event_id = ? AND status IN ('queued', 'failed_retrying', 'dead_letter')`,
     ).run(createdAt, event.id);
+
+    db.prepare(
+      `UPDATE endpoints
+       SET circuit_state = 'closed',
+           consecutive_failures = 0,
+           circuit_opened_at = NULL
+       WHERE id = ?`,
+    ).run(event.endpointId);
   }
 
   if (triggerSource === "heal" && ok) {

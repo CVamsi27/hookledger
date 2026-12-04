@@ -696,6 +696,11 @@ export function createTunnelGateway(options: TunnelGatewayOptions): TunnelGatewa
            SET status = 'succeeded', locked_by = NULL, locked_at = NULL, last_error = NULL, updated_at = ?
            WHERE event_id = ? AND status IN ('queued', 'failed_retrying', 'dead_letter')`,
         ).run(createdAt, event.id);
+        if (triggerSource === "heal") {
+          db.prepare(
+            "UPDATE drift_items SET healed_at = ? WHERE latest_event_id = ? AND healed_at IS NULL",
+          ).run(createdAt, event.id);
+        }
       }
 
       const attemptRow = db

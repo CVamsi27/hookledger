@@ -443,6 +443,7 @@ export function createApp(options: CreateAppOptions): Hono {
     authMode: options.authMode,
     masterKey,
     sessionSecret: options.sessionSecret,
+    fetcher,
   });
 
   const app = new Hono();
@@ -563,13 +564,15 @@ export function createApp(options: CreateAppOptions): Hono {
     }
   }
 
-  app.get("/api/health", (c) => {
-    return c.json({
-      ok: true,
-      service: "hookledger",
-      timestamp: new Date().toISOString(),
-    });
+  const healthPayload = () => ({
+    ok: true,
+    service: "hookledger",
+    version: "1.0.1",
+    timestamp: new Date().toISOString(),
   });
+
+  app.get("/api/health", (c) => c.json(healthPayload()));
+  app.get("/healthz", (c) => c.json(healthPayload()));
 
   auth.mountAuthRoutes(app);
 
@@ -1398,6 +1401,7 @@ export function createApp(options: CreateAppOptions): Hono {
 
     const nowMs = Date.now();
     const enqueuedIds: string[] = [];
+    const affectedEndpointIds = new Set<string>();
     let skippedCount = 0;
 
     db.exec("BEGIN IMMEDIATE");
@@ -1409,6 +1413,11 @@ export function createApp(options: CreateAppOptions): Hono {
       );
       const updateEventStmt = db.prepare(
         "UPDATE webhook_events SET delivery_status = 'queued' WHERE id = ?",
+      );
+      const halfOpenCircuitStmt = db.prepare(
+        `UPDATE endpoints
+         SET circuit_state = 'half_open', circuit_opened_at = NULL
+         WHERE id = ? AND circuit_state = 'open'`,
       );
 
       for (const row of rows) {
@@ -1425,7 +1434,12 @@ export function createApp(options: CreateAppOptions): Hono {
           maxAttempts: 6,
         });
         updateEventStmt.run(row.id);
+        affectedEndpointIds.add(row.endpoint_id);
         enqueuedIds.push(row.id);
+      }
+
+      for (const epId of affectedEndpointIds) {
+        halfOpenCircuitStmt.run(epId);
       }
 
       db.exec("COMMIT");
@@ -1695,6 +1709,15 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.post("/api/demo/seed", auth.requireAuth("member"), async (c) => {
+    if (egressMode === "strict") {
+      return c.json(
+        {
+          error:
+            "Demo sandbox targets loopback /demo/saas/webhook and is disabled while HOOKLEDGER_EGRESS_MODE=strict. Set HOOKLEDGER_EGRESS_MODE=permissive for local sandbox demos.",
+        },
+        403,
+      );
+    }
     const ctxAuth = auth.getAuth(c);
     const baseUrl = resolveBaseUrl(c.req.url);
     const result = await seedDemoIncident(
@@ -1797,9 +1820,13 @@ export function createApp(options: CreateAppOptions): Hono {
 
   app.get("/api/tunnels", auth.requireAuth("readonly"), (c) => {
     const ctxAuth = auth.getAuth(c);
-    const tunnels = options.tunnelGateway
+    const filterEndpointId = c.req.query("endpointId")?.trim();
+    const allTunnels = options.tunnelGateway
       ? options.tunnelGateway.listActiveSessions(ctxAuth.workspace.id)
       : listActiveTunnelSessionsForWorkspace(db, ctxAuth.workspace.id);
+    const tunnels = filterEndpointId
+      ? allTunnels.filter((t) => t.endpointId === filterEndpointId)
+      : allTunnels;
     return c.json({ tunnels });
   });
 
