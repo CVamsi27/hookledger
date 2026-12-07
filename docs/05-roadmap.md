@@ -150,3 +150,29 @@ Accelerate organic adoption with 1-command Docker deployment, copy-paste snapsho
 - `docker build -t hookledger:local . && docker compose up -d` starts healthy on `http://127.0.0.1:4521/api/health` and runs `POST /api/demo/seed` cleanly.
 - Bulk replay requeues only matching `failed`/`dead_letter` events without duplicating `delivered` events and respects workspace rate limits.
 - Retention job purges expired events cleanly while preserving active endpoints and audit summaries.
+
+---
+
+## Post-`v1.0.2` Roadmap (`v1.0.3` → `v2.0`)
+
+With `v1.0.2` released (`src/cli.ts`, WebSocket `listen` tunnel, encrypted alert channels, bulk replay, `examples/*`, and `migrations/001`–`003`), next phases harden package distribution, scale storage to Postgres, and integrate into RevPulse.
+
+### `v1.0.3` — Registry Distribution, Security Hygiene & Paddle Sync Parity
+- Review and merge open Dependabot PR `hookledger#1` (`@hono/node-server` `1.19.19 -> 2.1.6`) and run `npm run prepublishOnly`.
+- Complete public npm publication (`npx hookledger`) and tagged multi-arch container publishing via `Dockerfile` / `docker-compose.yml`.
+- Add direct Paddle Billing API pagination in `hybrid` entitlement reconciliation alongside Stripe, Razorpay, and LemonSqueezy (`test/provider-sync.test.ts`).
+
+### `v1.1.0` — Native PostgreSQL Storage Driver & Multi-Worker Scheduler
+- Enable a configurable Postgres connection pool driver executing directly against `migrations/001_phase1.sql`–`003_phase3_tunnels_alerts_bulk.sql` (`FORCE ROW LEVEL SECURITY`) in addition to built-in `node:sqlite`.
+- Add lease/advisory locking for scheduled nightly drift audits and staggered retry workers so horizontally scaled containers never duplicate deliveries.
+- Expand copy-paste `examples/` with Hono + Drizzle and Fastify webhook/snapshot adapters.
+
+### `v1.2.0` — RevPulse Bridge & Schema-Drift Guardrails
+- Add optional signed telemetry export into [**RevPulse**](https://github.com/CVamsi27/revpulse) so webhook DLQ spikes and entitlement drift correlate alongside synthetic frontend checkout outages.
+- Flag unexpected billing provider API/webhook payload schema mutations automatically (missing metadata keys, renamed subscription status enums) before silent parsing bugs occur.
+- Support configurable idempotent healing webhook callbacks to fix stale app entitlements after manual or automated replays.
+
+### `v2.0.0` — Managed Multi-Tenant Control Plane & Compliance Exports
+- Team RBAC, OIDC/SSO login, PagerDuty/Opsgenie alert escalation policies, and secret-rotation reminders.
+- MRR-at-risk and recovered-revenue dashboards tying each healed webhook or `canceled_retains_access` alert to saved subscription ARR.
+- Cryptographically signed CSV/JSON compliance audit exports for SOC 2 billing-control evidence.
