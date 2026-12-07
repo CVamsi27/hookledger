@@ -47,7 +47,7 @@
     "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "dependencies": {
-    "@hono/node-server": "^1.14.1",
+    "@hono/node-server": "^2.1.6",
     "hono": "^4.7.10",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
