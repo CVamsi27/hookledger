@@ -42,13 +42,17 @@ export interface ComputedDriftResult {
   items: ComputedDriftItem[];
 }
 
+export type PlanAliasMap = Record<string, string> | Map<string, string>;
+
 export interface ComputeDriftOptions {
   includeUnmatchedActiveAppRecords?: boolean;
+  planAliases?: PlanAliasMap;
 }
 
 export interface RunDriftAuditOptions {
   sourceMode?: DriftSourceMode;
   providerRecords?: ProviderEntitlement[];
+  planAliases?: PlanAliasMap;
 }
 
 export type EventTimestampLookup = Map<string, string> | Record<string, string>;
@@ -71,13 +75,43 @@ function normalizePlan(planId: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizePlanAliases(planAliases?: PlanAliasMap): Map<string, string> {
+  const normalized = new Map<string, string>();
+  if (!planAliases) {
+    return normalized;
+  }
+  const entries =
+    planAliases instanceof Map ? planAliases.entries() : Object.entries(planAliases);
+  for (const [rawKey, rawValue] of entries) {
+    const key = rawKey.trim();
+    const value = rawValue.trim();
+    if (key.length > 0 && value.length > 0) {
+      normalized.set(key, value);
+    }
+  }
+  return normalized;
+}
+
+function resolvePlanAlias(
+  planId: string | null,
+  aliases: Map<string, string>,
+): string | null {
+  if (planId === null) {
+    return null;
+  }
+  return aliases.get(planId) ?? planId;
+}
+
 function isFreePlan(planId: string | null): boolean {
   return !planId || planId.toLowerCase() === "free";
 }
 
-function isProviderPaidActive(record: ProviderEntitlement): boolean {
+function isProviderPaidActive(
+  record: ProviderEntitlement,
+  resolvedPlan?: string | null,
+): boolean {
   const status = record.billingStatus.toLowerCase();
-  const plan = normalizePlan(record.planId);
+  const plan = resolvedPlan !== undefined ? resolvedPlan : normalizePlan(record.planId);
   return ACTIVE_STATUSES.has(status) && !isFreePlan(plan);
 }
 
@@ -287,6 +321,7 @@ export function computeEntitlementDrift(
   appRecords: AppEntitlementRecord[],
   options?: ComputeDriftOptions,
 ): ComputedDriftResult {
+  const aliases = normalizePlanAliases(options?.planAliases);
   const appByCustomerId = new Map<string, AppEntitlementRecord>();
   for (const appRecord of appRecords) {
     appByCustomerId.set(appRecord.customerId, appRecord);
@@ -303,16 +338,21 @@ export function computeEntitlementDrift(
     seenCustomerIds.add(provider.customerId);
     const app = appByCustomerId.get(provider.customerId);
     const providerPlan = normalizePlan(provider.planId);
+    const effectiveProviderPlan = resolvePlanAlias(providerPlan, aliases);
     const providerStatus = provider.billingStatus.toLowerCase();
     const appPlan = normalizePlan(app?.planId);
     const appStatus = app ? app.status.trim().toLowerCase() : null;
 
     let driftKind: DriftKind = "synced";
 
-    if (isProviderPaidActive(provider)) {
+    if (isProviderPaidActive(provider, effectiveProviderPlan)) {
       if (!isAppPaidActive(app)) {
         driftKind = "paid_missing_access";
-      } else if (providerPlan && appPlan && providerPlan !== appPlan) {
+      } else if (
+        effectiveProviderPlan &&
+        appPlan &&
+        effectiveProviderPlan !== appPlan
+      ) {
         driftKind = "plan_mismatch";
       } else {
         driftKind = "synced";
@@ -405,6 +445,7 @@ export function runDriftAudit(
 
   const computed = computeEntitlementDrift(providerRecords, appRecords, {
     includeUnmatchedActiveAppRecords: sourceMode !== "webhook_ledger",
+    planAliases: options?.planAliases,
   });
 
   const auditId = `aud_${randomUUID().replace(/-/g, "").slice(0, 16)}`;

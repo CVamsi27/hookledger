@@ -158,6 +158,43 @@ function isValidDriftSourceMode(value: unknown): value is DriftSourceMode {
   );
 }
 
+function parsePlanAliases(
+  raw: unknown,
+):
+  | { ok: true; planAliases?: Record<string, string> }
+  | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true };
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error:
+        "planAliases must be a JSON object mapping provider plan IDs to internal tier names",
+    };
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    if (typeof rawVal !== "string") {
+      return {
+        ok: false,
+        error: "Each planAliases entry must map to a non-empty string tier name",
+      };
+    }
+    const key = rawKey.trim();
+    const val = rawVal.trim();
+    if (!key || !val) {
+      return {
+        ok: false,
+        error:
+          "planAliases keys and target tier values must be non-empty strings",
+      };
+    }
+    normalized[key] = val;
+  }
+  return { ok: true, planAliases: normalized };
+}
+
 function isValidEmailAddress(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const trimmed = value.trim();
@@ -1603,6 +1640,11 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
 
+    const parsedAliases = parsePlanAliases(body.planAliases);
+    if (!parsedAliases.ok) {
+      return c.json({ error: parsedAliases.error }, 400);
+    }
+
     const snap = await resolveAppSnapshot(endpoint, body);
     if (!snap.ok) {
       return c.json({ error: snap.error }, snap.status);
@@ -1610,6 +1652,7 @@ export function createApp(options: CreateAppOptions): Hono {
 
     const audit = runDriftAudit(db, endpoint.id, snap.records, {
       sourceMode: "webhook_ledger",
+      planAliases: parsedAliases.planAliases,
     });
     return c.json({ audit });
   });
@@ -1625,6 +1668,11 @@ export function createApp(options: CreateAppOptions): Hono {
     const body = await readOptionalJsonBody(c);
     if (!body) {
       return c.json({ error: "Invalid JSON body" }, 400);
+    }
+
+    const parsedAliases = parsePlanAliases(body.planAliases);
+    if (!parsedAliases.ok) {
+      return c.json({ error: parsedAliases.error }, 400);
     }
 
     const rawSourceMode = body.sourceMode ?? body.source_mode;
@@ -1688,6 +1736,7 @@ export function createApp(options: CreateAppOptions): Hono {
     const audit = runDriftAudit(db, endpoint.id, snap.records, {
       sourceMode,
       providerRecords,
+      planAliases: parsedAliases.planAliases,
     });
 
     const actor = actorFromAuth(ctxAuth);
