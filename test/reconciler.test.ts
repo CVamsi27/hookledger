@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createApp } from "../src/server/app.ts";
 import { createDatabase } from "../src/server/db.ts";
 import {
   computeEntitlementDrift,
@@ -253,6 +254,124 @@ describe("reconciler: deriveProviderEntitlements", () => {
       assert.equal(audit.revenueLeakCount, 1);
       assert.equal(audit.items[0].driftKind, "canceled_retains_access");
       assert.equal(audit.items[0].latestEventId, "evt_sub_deleted_t200");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("maps provider price IDs via planAliases in computeEntitlementDrift, runDriftAudit, and HTTP endpoints", async () => {
+    const appRecords: AppEntitlementRecord[] = [
+      { customerId: "cus_1", customerEmail: "one@acme.io", planId: "pro", status: "active" },
+    ];
+    const unmapped = computeEntitlementDrift(
+      [{ customerId: "cus_1", customerEmail: "one@acme.io", planId: "price_pro_monthly", billingStatus: "active", latestEventId: null }],
+      appRecords,
+    );
+    assert.equal(unmapped.planMismatchCount, 1);
+    assert.equal(unmapped.items[0]?.driftKind, "plan_mismatch");
+
+    const mapped = computeEntitlementDrift(
+      [{ customerId: "cus_1", customerEmail: "one@acme.io", planId: "price_pro_monthly", billingStatus: "active", latestEventId: null }],
+      appRecords,
+      { planAliases: { price_pro_monthly: "pro" } },
+    );
+    assert.equal(mapped.syncedCount, 1);
+    assert.equal(mapped.planMismatchCount, 0);
+    assert.equal(mapped.items[0]?.driftKind, "synced");
+    assert.equal(mapped.items[0]?.providerPlan, "price_pro_monthly");
+
+    const mappedMismatch = computeEntitlementDrift(
+      [{ customerId: "cus_1", customerEmail: "one@acme.io", planId: "price_studio_monthly", billingStatus: "active", latestEventId: null }],
+      appRecords,
+      { planAliases: { price_studio_monthly: "studio" } },
+    );
+    assert.equal(mappedMismatch.planMismatchCount, 1);
+    assert.equal(mappedMismatch.items[0]?.driftKind, "plan_mismatch");
+
+    const mappedFree = computeEntitlementDrift(
+      [{ customerId: "cus_free", customerEmail: null, planId: "price_free_tier", billingStatus: "active", latestEventId: null }],
+      [],
+      { planAliases: { price_free_tier: "free" } },
+    );
+    assert.equal(mappedFree.churnRiskCount, 0);
+    assert.equal(mappedFree.items[0]?.driftKind, "synced");
+
+    const db = createDatabase(":memory:");
+    try {
+      db.prepare(
+        `INSERT INTO endpoints (id, name, provider, target_url, ingest_key, signing_secret, created_at)
+         VALUES ('ep_alias', 'Alias Test', 'stripe', 'https://app.example.com/hook', 'ing_alias', 'whsec_alias', '2026-12-14T00:00:00.000Z')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO webhook_events (
+          id, endpoint_id, provider, provider_event_id, provider_created_at, event_type,
+          signature_valid, is_duplicate, customer_email, customer_id,
+          plan_id, billing_status, headers_json, raw_body, delivery_status, created_at
+        ) VALUES (
+          'evt_alias_1', 'ep_alias', 'stripe', 'evt_stripe_alias_1', '2026-12-14T01:00:00.000Z',
+          'customer.subscription.updated', 1, 0, 'one@acme.io', 'cus_1',
+          'price_pro_monthly', 'active', '{}', '{}', 'delivered', '2026-12-14T01:00:00.000Z'
+        )`,
+      ).run();
+
+      const audit = runDriftAudit(db, "ep_alias", appRecords, {
+        planAliases: { price_pro_monthly: "pro" },
+      });
+      assert.equal(audit.syncedCount, 1);
+      assert.equal(audit.planMismatchCount, 0);
+      assert.equal(audit.items[0]?.providerPlan, "price_pro_monthly");
+      assert.equal(audit.items[0]?.driftKind, "synced");
+
+      const app = createApp({ db, authMode: "none" });
+      const badRes = await app.request("http://localhost/api/endpoints/ep_alias/drift-audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          appSnapshot: appRecords,
+          planAliases: { price_pro_monthly: 123 },
+        }),
+      });
+      assert.equal(badRes.status, 400);
+
+      const goodRes = await app.request("http://localhost/api/endpoints/ep_alias/drift-audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          appSnapshot: appRecords,
+          planAliases: { price_pro_monthly: "pro" },
+        }),
+      });
+      assert.equal(goodRes.status, 200);
+      const goodJson = (await goodRes.json()) as {
+        audit: {
+          syncedCount: number;
+          planMismatchCount: number;
+          items: Array<{ providerPlan: string | null; driftKind: string }>;
+        };
+      };
+      assert.equal(goodJson.audit.syncedCount, 1);
+      assert.equal(goodJson.audit.planMismatchCount, 0);
+      assert.equal(goodJson.audit.items[0]?.providerPlan, "price_pro_monthly");
+      assert.equal(goodJson.audit.items[0]?.driftKind, "synced");
+
+      const syncRes = await app.request("http://localhost/api/endpoints/ep_alias/provider-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sourceMode: "provider_api",
+          providerSnapshot: [
+            { customerId: "cus_1", customerEmail: "one@acme.io", planId: "price_pro_monthly", billingStatus: "active" },
+          ],
+          appSnapshot: appRecords,
+          planAliases: { price_pro_monthly: "pro" },
+        }),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncJson = (await syncRes.json()) as {
+        audit: { syncedCount: number; planMismatchCount: number };
+      };
+      assert.equal(syncJson.audit.syncedCount, 1);
+      assert.equal(syncJson.audit.planMismatchCount, 0);
     } finally {
       db.close();
     }
