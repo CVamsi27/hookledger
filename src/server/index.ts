@@ -12,6 +12,7 @@ import {
 } from "./db.ts";
 import { createDemoState } from "./demo.ts";
 import type { DnsLookupFn, EgressMode } from "./egress.ts";
+import { logger } from "./logger.ts";
 import { createDriftScheduler } from "./scheduler.ts";
 import { createTunnelGateway } from "./tunnel.ts";
 import { createDeliveryWorker } from "./worker.ts";
@@ -45,12 +46,12 @@ export async function startServer(options?: StartServerOptions) {
   if (process.env.NODE_ENV === "production") {
     const effectiveAuthMode = resolveAuthMode(options?.authMode);
     if (effectiveAuthMode === "none") {
-      console.warn(
-        "[hookledger] WARNING: HOOKLEDGER_AUTH_MODE=none in NODE_ENV=production exposes an unauthenticated owner workspace.",
+      logger.warn(
+        "HOOKLEDGER_AUTH_MODE=none in NODE_ENV=production exposes an unauthenticated owner workspace.",
       );
     } else if (!process.env.RESEND_API_KEY?.trim()) {
-      console.warn(
-        "[hookledger] WARNING: RESEND_API_KEY is unset in production; magic-link sign-in emails will not be delivered.",
+      logger.warn(
+        "RESEND_API_KEY is unset in production; magic-link sign-in emails will not be delivered.",
       );
     }
   }
@@ -187,7 +188,7 @@ const isMain =
 
 if (isMain) {
   const instance = await startServer();
-  console.log(`HookLedger API listening on ${instance.baseUrl}`);
+  logger.info(`HookLedger API listening on ${instance.baseUrl}`);
 
   let closing = false;
   const shutdown = async () => {

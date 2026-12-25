@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { createRequestLogger } from "@veillelabs/hono-kit";
 import { Hono } from "hono";
 import { dispatchSingleAlertChannel, dispatchWorkspaceAlerts } from "./alerts.ts";
 import {
@@ -500,6 +501,13 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   const app = new Hono();
+
+  const { middleware: requestLogging } = createRequestLogger({
+    name: "hookledger",
+    level: process.env.LOG_LEVEL ?? "info",
+    redact: ["req.headers.authorization", "req.headers.cookie"],
+  });
+  app.use(requestLogging);
 
   function resolveBaseUrl(requestUrl: string): string {
     if (options.getBaseUrl) {

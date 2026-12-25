@@ -48,9 +48,12 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.6",
-    "hono": "^4.7.10",
+    "@veillelabs/hono-kit": "file:../hono-kit",
+    "@veillelabs/sqlite-kit": "file:../sqlite-kit",
+    "hono": "^4.13.28",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
