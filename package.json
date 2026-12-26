@@ -48,8 +48,8 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.6",
-    "@veillelabs/hono-kit": "file:../hono-kit",
-    "@veillelabs/sqlite-kit": "file:../sqlite-kit",
+    "@veillelabs/hono-kit": "https://codeload.github.com/CVamsi27/hono-kit/tar.gz/59ec7687e57aa0aadf4ecf8665ab301907fea57a",
+    "@veillelabs/sqlite-kit": "https://codeload.github.com/CVamsi27/sqlite-kit/tar.gz/c607dfd663961c11005796a42d05600159dac5b3",
     "hono": "^4.13.28",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
