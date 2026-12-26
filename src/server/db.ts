@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { getRow, getRows, openDatabase, runMigrations, type Migration } from "@veillelabs/sqlite-kit";
 import { decryptSecret, encryptSecret, getSecretLast4, maskSecret } from "./crypto.ts";
 import type { MasterKeyInput } from "./crypto.ts";
 import type {
@@ -255,11 +256,11 @@ export interface DriftScheduleSqlRow {
   updated_at: string;
 }
 
-const TABLES_SQL = `
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
-  PRAGMA busy_timeout = 5000;
-
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    name: "initial schema",
+    sql: `
   CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
@@ -480,7 +481,9 @@ const TABLES_SQL = `
     latest_event_id TEXT,
     healed_at TEXT
   );
-`;
+`,
+  },
+];
 
 const INDEXES_SQL = `
   CREATE INDEX IF NOT EXISTS idx_endpoints_workspace
@@ -581,12 +584,12 @@ export function ensureLocalOssWorkspace(db: DatabaseSync): {
      VALUES (?, ?, 'owner', ?)`,
   ).run(LOCAL_OSS_WORKSPACE_ID, LOCAL_OSS_USER_ID, nowIso);
 
-  const userRow = db
-    .prepare("SELECT * FROM users WHERE id = ?")
-    .get(LOCAL_OSS_USER_ID) as unknown as UserSqlRow;
-  const wsRow = db
-    .prepare("SELECT * FROM workspaces WHERE id = ?")
-    .get(LOCAL_OSS_WORKSPACE_ID) as unknown as WorkspaceSqlRow;
+  const userRow = getRow<UserSqlRow>(db, "SELECT * FROM users WHERE id = ?", LOCAL_OSS_USER_ID)!;
+  const wsRow = getRow<WorkspaceSqlRow>(
+    db,
+    "SELECT * FROM workspaces WHERE id = ?",
+    LOCAL_OSS_WORKSPACE_ID,
+  )!;
 
   return {
     user: {
@@ -607,12 +610,8 @@ export function createDatabase(dbPath?: string): DatabaseSync {
   const resolvedPath =
     dbPath ?? process.env.HOOKLEDGER_DB_PATH ?? path.resolve(process.cwd(), "data/hookledger.db");
 
-  if (resolvedPath !== ":memory:") {
-    mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  }
-
-  const db = new DatabaseSync(resolvedPath);
-  db.exec(TABLES_SQL);
+  const db = openDatabase({ path: resolvedPath, busyTimeoutMs: 5000 });
+  runMigrations(db, MIGRATIONS);
   ensurePhase1Migrations(db);
   ensurePhase2Migrations(db);
   ensurePhase3Migrations(db);
@@ -766,9 +765,7 @@ export function mapDriftAuditRow(
 }
 
 export function getEndpointById(db: DatabaseSync, id: string): EndpointRecord | null {
-  const row = db
-    .prepare("SELECT * FROM endpoints WHERE id = ?")
-    .get(id) as EndpointSqlRow | undefined;
+  const row = getRow<EndpointSqlRow>(db, "SELECT * FROM endpoints WHERE id = ?", id);
   return row ? mapEndpointRow(row) : null;
 }
 
@@ -777,23 +774,25 @@ export function getEndpointByIdForWorkspace(
   id: string,
   workspaceId: string,
 ): EndpointRecord | null {
-  const row = db
-    .prepare("SELECT * FROM endpoints WHERE id = ? AND workspace_id = ?")
-    .get(id, workspaceId) as EndpointSqlRow | undefined;
+  const row = getRow<EndpointSqlRow>(
+    db,
+    "SELECT * FROM endpoints WHERE id = ? AND workspace_id = ?",
+    id,
+    workspaceId,
+  );
   return row ? mapEndpointRow(row) : null;
 }
 
 export function getEndpointByIngestKey(db: DatabaseSync, ingestKey: string): EndpointRecord | null {
-  const row = db
-    .prepare("SELECT * FROM endpoints WHERE ingest_key = ?")
-    .get(ingestKey) as EndpointSqlRow | undefined;
+  const row = getRow<EndpointSqlRow>(db, "SELECT * FROM endpoints WHERE ingest_key = ?", ingestKey);
   return row ? mapEndpointRow(row) : null;
 }
 
 export function listEndpoints(db: DatabaseSync): EndpointRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM endpoints ORDER BY created_at DESC, rowid DESC")
-    .all() as unknown as EndpointSqlRow[];
+  const rows = getRows<EndpointSqlRow>(
+    db,
+    "SELECT * FROM endpoints ORDER BY created_at DESC, rowid DESC",
+  );
   return rows.map(mapEndpointRow);
 }
 
@@ -801,9 +800,11 @@ export function listEndpointsForWorkspace(
   db: DatabaseSync,
   workspaceId: string,
 ): EndpointRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM endpoints WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
-    .all(workspaceId) as unknown as EndpointSqlRow[];
+  const rows = getRows<EndpointSqlRow>(
+    db,
+    "SELECT * FROM endpoints WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
+    workspaceId,
+  );
   return rows.map(mapEndpointRow);
 }
 
@@ -957,9 +958,7 @@ export function toEndpointPublicView(
 }
 
 export function getEventById(db: DatabaseSync, id: string): WebhookEventRecord | null {
-  const row = db
-    .prepare("SELECT * FROM webhook_events WHERE id = ?")
-    .get(id) as WebhookEventSqlRow | undefined;
+  const row = getRow<WebhookEventSqlRow>(db, "SELECT * FROM webhook_events WHERE id = ?", id);
   return row ? mapEventRow(row) : null;
 }
 
@@ -968,21 +967,24 @@ export function getEventByIdForWorkspace(
   id: string,
   workspaceId: string,
 ): WebhookEventRecord | null {
-  const row = db
-    .prepare(
-      `SELECT we.*
-       FROM webhook_events we
-       JOIN endpoints e ON e.id = we.endpoint_id
-       WHERE we.id = ? AND e.workspace_id = ?`,
-    )
-    .get(id, workspaceId) as WebhookEventSqlRow | undefined;
+  const row = getRow<WebhookEventSqlRow>(
+    db,
+    `SELECT we.*
+     FROM webhook_events we
+     JOIN endpoints e ON e.id = we.endpoint_id
+     WHERE we.id = ? AND e.workspace_id = ?`,
+    id,
+    workspaceId,
+  );
   return row ? mapEventRow(row) : null;
 }
 
 export function getEventAttempts(db: DatabaseSync, eventId: string): DeliveryAttemptRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM delivery_attempts WHERE event_id = ? ORDER BY created_at ASC, rowid ASC")
-    .all(eventId) as unknown as DeliveryAttemptSqlRow[];
+  const rows = getRows<DeliveryAttemptSqlRow>(
+    db,
+    "SELECT * FROM delivery_attempts WHERE event_id = ? ORDER BY created_at ASC, rowid ASC",
+    eventId,
+  );
   return rows.map(mapAttemptRow);
 }
 
@@ -1019,9 +1021,7 @@ export function enqueueDeliveryJob(
 }
 
 export function getDeliveryJobById(db: DatabaseSync, id: string): DeliveryJobRecord | null {
-  const row = db
-    .prepare("SELECT * FROM delivery_jobs WHERE id = ?")
-    .get(id) as DeliveryJobSqlRow | undefined;
+  const row = getRow<DeliveryJobSqlRow>(db, "SELECT * FROM delivery_jobs WHERE id = ?", id);
   return row ? mapDeliveryJobRow(row) : null;
 }
 
@@ -1029,11 +1029,11 @@ export function getLatestDeliveryJobForEvent(
   db: DatabaseSync,
   eventId: string,
 ): DeliveryJobRecord | null {
-  const row = db
-    .prepare(
-      "SELECT * FROM delivery_jobs WHERE event_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    )
-    .get(eventId) as DeliveryJobSqlRow | undefined;
+  const row = getRow<DeliveryJobSqlRow>(
+    db,
+    "SELECT * FROM delivery_jobs WHERE event_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    eventId,
+  );
   return row ? mapDeliveryJobRow(row) : null;
 }
 
@@ -1057,11 +1057,11 @@ export function listDeliveryJobs(
   const limit = filters?.limit ?? 100;
   params.push(limit);
 
-  const rows = db
-    .prepare(
-      `SELECT * FROM delivery_jobs ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
-    )
-    .all(...params) as unknown as DeliveryJobSqlRow[];
+  const rows = getRows<DeliveryJobSqlRow>(
+    db,
+    `SELECT * FROM delivery_jobs ${whereClause} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    ...params,
+  );
   return rows.map(mapDeliveryJobRow);
 }
 
@@ -1115,13 +1115,18 @@ export function updateDeliveryJob(
 }
 
 export function listDriftAudits(db: DatabaseSync, endpointId: string): DriftAuditRecord[] {
-  const auditRows = db
-    .prepare("SELECT * FROM drift_audits WHERE endpoint_id = ? ORDER BY created_at DESC, rowid DESC")
-    .all(endpointId) as unknown as DriftAuditSqlRow[];
+  const auditRows = getRows<DriftAuditSqlRow>(
+    db,
+    "SELECT * FROM drift_audits WHERE endpoint_id = ? ORDER BY created_at DESC, rowid DESC",
+    endpointId,
+  );
 
-  const itemStmt = db.prepare("SELECT * FROM drift_items WHERE audit_id = ? ORDER BY rowid ASC");
   return auditRows.map((auditRow) => {
-    const itemRows = itemStmt.all(auditRow.id) as unknown as DriftItemSqlRow[];
+    const itemRows = getRows<DriftItemSqlRow>(
+      db,
+      "SELECT * FROM drift_items WHERE audit_id = ? ORDER BY rowid ASC",
+      auditRow.id,
+    );
     return mapDriftAuditRow(auditRow, itemRows.map(mapDriftItemRow));
   });
 }
@@ -1145,9 +1150,11 @@ export function listApiKeysForWorkspace(
   db: DatabaseSync,
   workspaceId: string,
 ): ApiKeyPublicView[] {
-  const rows = db
-    .prepare("SELECT * FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
-    .all(workspaceId) as unknown as ApiKeySqlRow[];
+  const rows = getRows<ApiKeySqlRow>(
+    db,
+    "SELECT * FROM api_keys WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
+    workspaceId,
+  );
   return rows.map(mapApiKeyRow);
 }
 
@@ -1206,11 +1213,12 @@ export function listAuditLogsForWorkspace(
   limit = 100,
 ): AuditLogRecord[] {
   const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 500);
-  const rows = db
-    .prepare(
-      "SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-    )
-    .all(workspaceId, safeLimit) as unknown as AuditLogSqlRow[];
+  const rows = getRows<AuditLogSqlRow>(
+    db,
+    "SELECT * FROM audit_logs WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    workspaceId,
+    safeLimit,
+  );
 
   return rows.map((row) => {
     let metadata: Record<string, unknown> = {};
@@ -1316,9 +1324,11 @@ export function listAlertChannelRowsForWorkspace(
   db: DatabaseSync,
   workspaceId: string,
 ): AlertChannelSqlRow[] {
-  return db
-    .prepare("SELECT * FROM alert_channels WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
-    .all(workspaceId) as unknown as AlertChannelSqlRow[];
+  return getRows<AlertChannelSqlRow>(
+    db,
+    "SELECT * FROM alert_channels WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
+    workspaceId,
+  );
 }
 
 export function listAlertChannelsForWorkspace(
@@ -1336,9 +1346,12 @@ export function getAlertChannelRowByIdForWorkspace(
   channelId: string,
   workspaceId: string,
 ): AlertChannelSqlRow | null {
-  const row = db
-    .prepare("SELECT * FROM alert_channels WHERE id = ? AND workspace_id = ?")
-    .get(channelId, workspaceId) as unknown as AlertChannelSqlRow | undefined;
+  const row = getRow<AlertChannelSqlRow>(
+    db,
+    "SELECT * FROM alert_channels WHERE id = ? AND workspace_id = ?",
+    channelId,
+    workspaceId,
+  );
   return row ?? null;
 }
 
@@ -1541,11 +1554,12 @@ export function listAlertDeliveriesForWorkspace(
   limit = 50,
 ): AlertDeliveryRecord[] {
   const safeLimit = Math.min(Math.max(1, Math.floor(limit)), 200);
-  const rows = db
-    .prepare(
-      "SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-    )
-    .all(workspaceId, safeLimit) as unknown as AlertDeliverySqlRow[];
+  const rows = getRows<AlertDeliverySqlRow>(
+    db,
+    "SELECT * FROM alert_deliveries WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+    workspaceId,
+    safeLimit,
+  );
 
   return rows.map((row) => {
     const eventKind: AlertEventKind =
@@ -1591,9 +1605,11 @@ export function listDriftSchedulesForWorkspace(
   db: DatabaseSync,
   workspaceId: string,
 ): DriftScheduleRecord[] {
-  const rows = db
-    .prepare("SELECT * FROM drift_schedules WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC")
-    .all(workspaceId) as unknown as DriftScheduleSqlRow[];
+  const rows = getRows<DriftScheduleSqlRow>(
+    db,
+    "SELECT * FROM drift_schedules WHERE workspace_id = ? ORDER BY created_at DESC, rowid DESC",
+    workspaceId,
+  );
   return rows.map(mapDriftScheduleRow);
 }
 
@@ -1602,9 +1618,12 @@ export function getDriftScheduleByEndpointForWorkspace(
   endpointId: string,
   workspaceId: string,
 ): DriftScheduleRecord | null {
-  const row = db
-    .prepare("SELECT * FROM drift_schedules WHERE endpoint_id = ? AND workspace_id = ?")
-    .get(endpointId, workspaceId) as unknown as DriftScheduleSqlRow | undefined;
+  const row = getRow<DriftScheduleSqlRow>(
+    db,
+    "SELECT * FROM drift_schedules WHERE endpoint_id = ? AND workspace_id = ?",
+    endpointId,
+    workspaceId,
+  );
   return row ? mapDriftScheduleRow(row) : null;
 }
 
@@ -1726,9 +1745,7 @@ export function insertTunnelSession(
     nowIso,
     nowIso,
   );
-  const row = db
-    .prepare("SELECT * FROM tunnel_sessions WHERE id = ?")
-    .get(id) as unknown as TunnelSessionSqlRow;
+  const row = getRow<TunnelSessionSqlRow>(db, "SELECT * FROM tunnel_sessions WHERE id = ?", id)!;
   return mapTunnelSessionRow(row);
 }
 
@@ -1772,12 +1789,12 @@ export function listActiveTunnelSessionsForWorkspace(
   db: DatabaseSync,
   workspaceId: string,
 ): TunnelSessionRecord[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM tunnel_sessions
-       WHERE workspace_id = ? AND status = 'connected'
-       ORDER BY connected_at DESC, rowid DESC`,
-    )
-    .all(workspaceId) as unknown as TunnelSessionSqlRow[];
+  const rows = getRows<TunnelSessionSqlRow>(
+    db,
+    `SELECT * FROM tunnel_sessions
+     WHERE workspace_id = ? AND status = 'connected'
+     ORDER BY connected_at DESC, rowid DESC`,
+    workspaceId,
+  );
   return rows.map(mapTunnelSessionRow);
 }
