@@ -52,6 +52,17 @@ export interface DeliveryWorker {
   stop: () => Promise<void>;
 }
 
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
+
+export function retryAfterDelayMs(value: string | null, now: Date): number {
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Math.min(Number(value) * 1000, MAX_RETRY_AFTER_MS);
+  const date = new Date(value);
+  // Date.parse also accepts arbitrary numbers and partial dates. Require an HTTP date.
+  if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return 0;
+  return Math.min(Math.max(0, date.getTime() - now.getTime()), MAX_RETRY_AFTER_MS);
+}
+
 export function computeBackoffDelayMs(
   attemptNumber: number,
   backoffScheduleMs: readonly number[] = DEFAULT_BACKOFF_SCHEDULE_MS,
@@ -224,6 +235,7 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
       }
 
       const triggerSource = job.attemptCount === 0 ? "initial" : "retry";
+      let retryAfter: string | null = null;
       let ok = false;
       let lastError: string | null = null;
 
@@ -235,6 +247,7 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
           egressMode,
           dnsLookup,
         });
+        retryAfter = result.retryAfter;
         ok = result.attempt.ok;
         lastError = result.attempt.errorMessage;
       } catch (err) {
@@ -320,11 +333,12 @@ export function createDeliveryWorker(options: DeliveryWorkerOptions): DeliveryWo
               attemptCount: nextAttemptCount,
             };
           } else {
-            const delayMs = computeBackoffDelayMs(
+            const localDelayMs = computeBackoffDelayMs(
               nextAttemptCount,
               backoffScheduleMs,
               disableJitter,
             );
+            const delayMs = Math.max(localDelayMs, retryAfterDelayMs(retryAfter, finishDate));
             const nextRunAt = new Date(finishDate.getTime() + delayMs).toISOString();
 
             db.prepare(

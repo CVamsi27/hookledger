@@ -17,6 +17,7 @@ export interface ForwardEventOptions {
 
 export interface ForwardEventResult {
   attempt: DeliveryAttemptRecord;
+  retryAfter: string | null;
   event: WebhookEventRecord;
 }
 
@@ -81,6 +82,7 @@ export async function forwardEvent(
   const headers = buildOutboundHeaders(event.headers, event.id, attemptNumber);
 
   const startedAt = performance.now();
+  let retryAfter: string | null = null;
   let httpStatus: number | null = null;
   let ok = false;
   let responseBody: string | null = null;
@@ -103,6 +105,7 @@ export async function forwardEvent(
     );
 
     httpStatus = response.status;
+    if (httpStatus === 429 || httpStatus === 503) retryAfter = response.headers.get("retry-after");
     ok = response.ok;
     const text = await response.text();
     responseBody = text.length > 4000 ? `${text.slice(0, 4000)}…` : text;
@@ -173,6 +176,7 @@ export async function forwardEvent(
 
   return {
     attempt: mapAttemptRow(attemptRow),
+    retryAfter,
     event: updatedEvent,
   };
 }

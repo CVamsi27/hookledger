@@ -29,7 +29,7 @@ import {
 } from "../src/server/egress.ts";
 import { startServer } from "../src/server/index.ts";
 import { buildProviderPayload, signPayload } from "../src/server/providers.ts";
-import { createDeliveryWorker } from "../src/server/worker.ts";
+import { createDeliveryWorker, retryAfterDelayMs } from "../src/server/worker.ts";
 import type {
   DeliveryAttemptRecord,
   DeliveryJobRecord,
@@ -746,6 +746,12 @@ describe("Phase 1 Security & Async Queue Verification", () => {
 
     const mockFetcher: typeof fetch = async () => {
       outboundCalls += 1;
+      if (outboundCalls === 1) {
+        return new Response("Busy", { status: 429, headers: { "Retry-After": "3" } });
+      }
+      if (outboundCalls === 2) {
+        return new Response("Unavailable", { status: 503, headers: { "Retry-After": "1" } });
+      }
       return new Response(
         returnStatus === 200 ? JSON.stringify({ ok: true }) : "Downstream failure",
         { status: returnStatus },
@@ -822,8 +828,11 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       assert.equal(jobAfter.status, "failed_retrying");
       assert.equal(jobAfter.attemptCount, 1);
 
-      // Advance 1000ms for attempt 2 -> fails -> threshold 2 reached -> circuit opens!
-      currentTimeMs += 1_000;
+      // A throttled endpoint asked us to wait longer than the 1s local backoff.
+      currentTimeMs += 2_999;
+      assert.equal(await worker.processNextJob(), false);
+      assert.equal(outboundCalls, 1);
+      currentTimeMs += 1;
       assert.equal(await worker.processNextJob(), true);
       assert.equal(outboundCalls, 2);
       epAfter = getEndpointById(db, endpoint.id)!;
@@ -833,6 +842,9 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       jobAfter = getDeliveryJobById(db, ing1Json.job.id)!;
       assert.equal(jobAfter.status, "failed_retrying");
       assert.equal(jobAfter.attemptCount, 2);
+
+      // A 1s retry hint on the 503 must not shorten the local 2s backoff.
+      assert.equal(jobAfter.nextRunAt, new Date(currentTimeMs + 2_000).toISOString());
 
       // Advance 2000ms (retry delay elapsed, but circuit cooldown 10_000ms NOT elapsed!)
       // Worker must reschedule job without calling outbound fetcher!
@@ -985,4 +997,14 @@ describe("Phase 1 Security & Async Queue Verification", () => {
       db.close();
     }
   });
+});
+
+it("interprets bounded Retry-After delays and HTTP dates, ignoring malformed values", () => {
+  const now = new Date("2026-12-01T00:00:00Z");
+  assert.equal(retryAfterDelayMs("120", now), 120_000);
+  assert.equal(retryAfterDelayMs("Tue, 01 Dec 2026 00:01:00 GMT", now), 60_000);
+  assert.equal(retryAfterDelayMs("999999999", now), 86_400_000);
+  for (const bad of [null, "Mon, 30 Nov 2026 00:00:00 GMT", "-1", "0.5", "tomorrow", "1000ms"]) {
+    assert.equal(retryAfterDelayMs(bad, now), 0);
+  }
 });
