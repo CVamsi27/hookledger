@@ -90,6 +90,10 @@ Drop one read-only `/api/entitlements-snapshot` handler into your backend so Hoo
 
 ---
 
+### When an endpoint asks for more time
+
+For HTTP 429 and 503 responses, the delivery worker uses the longer of local backoff and the endpoint’s [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) delay. It accepts whole seconds or a standard GMT date such as `Tue, 01 Dec 2026 00:01:00 GMT`. Remote delays are capped at 24 hours. Invalid or past dates fall back to local scheduling. Attempt limits still apply.
+
 ## CLI Usage
 
 Create a workspace API key (`hl_key_...`) in the UI (**API Keys** modal) or via `POST /api/api-keys`, then run via `npx hookledger` (registered in `package.json` `bin`) or `node src/cli.ts`:
